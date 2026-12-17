@@ -25,6 +25,7 @@ const MIGRATED_VIEWS: Record<string, () => Promise<{ default: Component }>> = {
   '/mcp-manage': () => import('@/views/McpManageView.vue'),
   '/knowledge': () => import('@/views/KnowledgeListView.vue'),
   '/tenders': () => import('@/views/BidGenView.vue'),
+  '/tenders-fusion': () => import('@/views/FusionBidView.vue'),
   '/tenders/workbench': () => import('@/views/TenderWorkbenchView.vue'),
   '/tender-package-wizard': () => import('@/views/TenderPackageWizard.vue'),
   '/tender-package': () => import('@/views/TenderPackageView.vue'),

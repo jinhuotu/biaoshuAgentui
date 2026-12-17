@@ -28,7 +28,7 @@ const savedScroll = ref(0)
 function isItemActive(item: NavItem, pathname: string) {
   if (item.href === '/') return pathname === '/'
   if (isQuotePath(item.href)) return isQuotePath(pathname)
-  return pathname.startsWith(item.href)
+  return pathname === item.href || pathname.startsWith(`${item.href}/`)
 }
 
 function itemDesc(item: NavItem) {

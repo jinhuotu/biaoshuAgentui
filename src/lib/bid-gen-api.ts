@@ -37,9 +37,26 @@ export type TenderLot = {
   awardRule: string
 }
 
+export type ScoreSource = { block: number; table: number; row: number; cells: string[] }
+export type ScoreGroup = {
+  volume: TenderCriterion['volume']
+  total?: number
+  sourcePath: string
+  source: ScoreSource
+  method?: string
+  condition?: string
+  conditionSource?: ScoreSource
+}
+
 export type TenderCriterion = {
   criterionId: string
-  volume: 'business' | 'technical'
+  volume: 'business' | 'technical' | 'comprehensive'
+  details?: {
+    clause: string
+    method: 'overall' | 'fixed' | 'individual' | 'qualitative'
+    fixedScore?: number
+    sources: ScoreSource[]
+  } | null
   category: string
   group: string
   factor: string
@@ -50,6 +67,21 @@ export type TenderCriterion = {
 }
 
 export type FormatItem = {
+  details?: {
+    sourcePath: string
+    chapter: string
+    originalNumber: string
+    bodyTitle: string
+    bodyBlock: number | null
+    notice?: { text: string; block: number } | null
+    basis: string
+    mode: 'draft' | 'original'
+    applicability: 'excluded' | 'conditional' | 'required'
+    hasTable?: boolean
+    preview?: string[]
+    attachments?: string[]
+    targets?: { id: string; factor: string; rule: string; anchor: string; addTitle: boolean }[]
+  } | null
   volume: string
   number: string
   title: string
@@ -85,6 +117,8 @@ export type TenderInfo = {
   consortiumAllowed: boolean
   lots: TenderLot[]
   criteria: TenderCriterion[]
+  scoreGroups?: ScoreGroup[]
+  vetoConditions?: { sourcePath: string; block: number; endBlock: number; rule: string }[]
   scoringWeights?: Record<string, { technical: number; business: number; price: number }>
   formatItems: FormatItem[]
   techSpecs: TechSpec[]
@@ -234,7 +268,51 @@ export type GenerateResult = {
   }
 }
 
+export type FusionField = {
+  key: string; label: string; display: string; row: number; col: number
+  ref: string; origin: string; default: string; value: string; kind: string; required: boolean
+}
+export type FusionGrid = {
+  key: string; title: string; source: string; block: number; boxed?: boolean; branches?: number
+  header: number; fields: FusionField[]; options: { name: string; values: Record<string, string> }[]
+}
+export type FusionInput = {
+  tenderNo?: string
+  tenderer?: string
+  formValues?: Record<string, string>
+  applicability?: Record<string, string>
+  additionalProofs?: Record<string, string[]>
+  blindReviewed?: boolean
+  responses?: Record<string, string>
+  projectName: string; lotCodes: string[]; packageNo: string; signDate: string
+  deadline: string; price: string; versions: Record<string, string>; bindings: Record<string, string>
+}
+
+export type FusionCheck = {
+  group: string; message: string; target: string; severity: 'block' | 'required' | 'confirm' | 'warning'
+}
+export type InternalDraft = {
+  version: string; generatedAt: string; unresolved: number
+  files: { name: string; label: string; size: number; sha256: string }[]
+}
+export type FusionManifest = {
+  checks?: FusionCheck[]
+  canDraft?: boolean
+  templates?: { source: string; chapter: string; firstBlock: number; tables: number; sections: number; textboxes: number }[]
+  conditions?: { key: string; source: string; title: string; block: number }[]
+  forms?: FusionGrid[]
+  drafts?: Record<string, string>
+  blind?: boolean
+  status: 'ready' | 'warning' | 'blocked'; bidderName: string; packageNo: string; token: string; issues: string[]; warnings: string[]
+  choices: { group: string; paths: string[]; selected: string; fixed: boolean; citedBy: string[] }[]
+  anchors: { key: string; source: string; title: string; category?: string; drawing?: string; suggested?: string; options: { id: string; name: string; fileName: string; reason?: string; origin?: string }[] }[]
+}
+
 export type BidTask = {
+  mode?: 'fusion'
+  internalDraft?: InternalDraft | null
+  fusionInput?: FusionInput
+  fusionManifest?: FusionManifest
   id: string
   recordId?: string | null
   workflowStatus?: string | null
@@ -247,7 +325,7 @@ export type BidTask = {
   tree: TreeEntry[]
   selection: { lotCodes: string[]; packageNo: string; signDate: string }
   tender: TenderInfo
-  result: GenerateResult | null
+  result: GenerateResult | Pick<GenerateResult, 'generatedAt' | 'contentDigest' | 'files'> | null
 }
 
 export type BidTaskSummary = {
@@ -317,7 +395,7 @@ function request<T>(path: string, method = 'GET', body?: unknown) {
   return apiRequest<T>(BASE + path, { method, body, token: getAccessToken() })
 }
 
-export const listBidTasks = () => request<BidTaskSummary[]>('/tasks')
+export const listBidTasks = (fusion = false) => request<BidTaskSummary[]>(fusion ? '/tasks?fusion=true' : '/tasks')
 
 export const fetchBidTask = (id: string) => request<BidTask>(`/tasks/${id}`)
 
@@ -343,11 +421,26 @@ export function importCorpusFile(file: File) {
 
 export const deleteCorpusSource = (id: string) => request<CorpusSummary>(`/corpus/${id}`, 'DELETE')
 
-export function uploadTenderArchive(file: File) {
+export function uploadTenderArchive(file: File, fusion = false) {
   const form = new FormData()
   form.append('file', file)
-  return request<BidTask>('/tasks', 'POST', form)
+  return request<BidTask>(fusion ? '/tasks?fusion=true' : '/tasks', 'POST', form)
 }
+
+export const generateFusionDraft = (id: string, input: FusionInput) =>
+  request<{ draft: InternalDraft; manifest: FusionManifest }>(`/tasks/${id}/fusion/drafts`, 'POST', input)
+
+export function uploadFusionDrawing(id: string, kind: string, file: File) {
+  const body = new FormData()
+  body.append('file', file)
+  return request<{ id: string }>(`/tasks/${id}/fusion/drawings/${encodeURIComponent(kind)}`, 'POST', body)
+}
+
+export const preflightFusion = (id: string, input: FusionInput) =>
+  request<FusionManifest>(`/tasks/${id}/fusion/preflight`, 'POST', input)
+
+export const generateFusion = (id: string, input: FusionInput, confirmation: string) =>
+  request<BidTask>(`/tasks/${id}/fusion/generate`, 'POST', { ...input, confirmation })
 
 export function generateBid(
   id: string,
@@ -356,8 +449,13 @@ export function generateBid(
   return request<BidTask>(`/tasks/${id}/generate`, 'POST', selection)
 }
 
-export function downloadBidFile(taskId: string, fileName: string, recordId?: string) {
-  const source = recordId ? `records/${recordId}` : `tasks/${taskId}`
+function bidFileSource(taskId: string, recordId?: string, draft?: string) {
+  if (draft) return `tasks/${taskId}/fusion/drafts/${draft}`
+  return recordId ? `records/${recordId}` : `tasks/${taskId}`
+}
+
+export function downloadBidFile(taskId: string, fileName: string, recordId?: string, draft?: string) {
+  const source = bidFileSource(taskId, recordId, draft)
   return apiDownload(`${BASE}/${source}/files/${encodeURIComponent(fileName)}`, {
     token: getAccessToken(),
     fallbackName: fileName,
@@ -365,9 +463,9 @@ export function downloadBidFile(taskId: string, fileName: string, recordId?: str
 }
 
 /** 预览用：拿到 Word 文件的二进制，交给 docx-preview 渲染 */
-export async function fetchBidFileBlob(taskId: string, fileName: string, recordId?: string): Promise<Blob> {
+export async function fetchBidFileBlob(taskId: string, fileName: string, recordId?: string, draft?: string): Promise<Blob> {
   const token = getAccessToken()
-  const source = recordId ? `records/${recordId}` : `tasks/${taskId}`
+  const source = bidFileSource(taskId, recordId, draft)
   const response = await fetch(
     `${getApiBaseUrl()}${BASE}/${source}/files/${encodeURIComponent(fileName)}`,
     { headers: token ? { Authorization: `Bearer ${token}`, 'X-Access-Token': token } : {} },

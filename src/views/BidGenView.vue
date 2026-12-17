@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ArrowLeft, ArrowRight, Check, FileArchive, FolderOpen, History, RefreshCw, Sparkles, Trash2, UploadCloud } from 'lucide-vue-next'
 import { PageHeader, Panel } from '@/components/ui-kit'
 import BidGenCorpusPanel from '@/components/bid-gen/BidGenCorpusPanel.vue'
 import BidGenProfilePanel from '@/components/bid-gen/BidGenProfilePanel.vue'
 import BidGenResultPanel from '@/components/bid-gen/BidGenResultPanel.vue'
+import FusionFormPanel from '@/components/bid-gen/FusionFormPanel.vue'
 import BidGenTenderPanel from '@/components/bid-gen/BidGenTenderPanel.vue'
 import { prepareDroppedBidUpload, prepareSelectedBidUpload } from '@/lib/bid-gen-upload'
 import {
@@ -22,11 +23,15 @@ import {
 import { submitTenderRecord } from '@/lib/tenders-api'
 import { TASK_STATUS_LABEL, type TaskStatus } from '@/lib/tender-tasks'
 
+const props = defineProps<{ fusion?: boolean }>()
+const tenderPanel = ref<InstanceType<typeof BidGenTenderPanel> | null>(null)
+const fusionForm = ref<InstanceType<typeof FusionFormPanel> | null>(null)
+
 const STEPS = [
   { title: '上传招标文件', hint: '压缩包 / 嵌套压缩包' },
   { title: '解析确认', hint: '分标 · 评分 · 格式' },
-  { title: '企业资料与证件', hint: '资料补全 · 效期校验' },
-  { title: '生成与自查', hint: 'Word · 评分自查' },
+  props.fusion ? { title: '资料匹配与补充', hint: '投标人 · 证件检查' } : { title: '企业资料与证件', hint: '资料补全 · 效期校验' },
+  props.fusion ? { title: '预览与正式生成', hint: '内部草稿 · 填报核对' } : { title: '生成与自查', hint: 'Word · 评分自查' },
 ] as const
 
 const route = useRoute()
@@ -35,7 +40,7 @@ const router = useRouter()
 const stepIndex = ref(0)
 const task = ref<BidTask | null>(null)
 const tasks = ref<BidTaskSummary[]>([])
-const busy = ref<'' | 'upload' | 'open' | 'generate' | 'confirm' | 'submit'>('')
+const busy = ref<'' | 'upload' | 'open' | 'draft' | 'check' | 'generate' | 'confirm' | 'submit'>('')
 const errorMessage = ref('')
 const dragging = ref(false)
 const lotCodes = ref<string[]>([])
@@ -47,7 +52,10 @@ const fileInput = ref<HTMLInputElement | null>(null)
 const folderInput = ref<HTMLInputElement | null>(null)
 const uploadMessage = ref('')
 
-const maxStep = computed(() => (!task.value ? 0 : task.value.result ? 3 : 2))
+const editing = ref(false)
+const reviewing = computed(() => props.fusion && stepIndex.value === 3 && (!task.value?.result || editing.value))
+const maxStep = computed(() => (!task.value ? 0 : task.value.result || (props.fusion && stepIndex.value >= 2) ? 3 : 2))
+const pending = computed(() => !!busy.value || !!profilePanel.value?.pending || !!fusionForm.value?.uploading)
 const certificateIssues = computed(() =>
   certificateCheck.value ? certificateCheck.value.summary.expired + certificateCheck.value.missing.length : 0,
 )
@@ -57,6 +65,7 @@ function describeError(error: unknown) {
 }
 
 function applyTask(next: BidTask, step: number) {
+  editing.value = false
   task.value = next
   lotCodes.value = [...next.selection.lotCodes]
   packageNo.value = next.selection.packageNo
@@ -66,7 +75,7 @@ function applyTask(next: BidTask, step: number) {
 }
 
 async function refreshTasks() {
-  tasks.value = await listBidTasks()
+  tasks.value = await listBidTasks(props.fusion)
 }
 
 async function upload(prepare: () => Promise<File>) {
@@ -77,7 +86,7 @@ async function upload(prepare: () => Promise<File>) {
   try {
     const file = await prepare()
     uploadMessage.value = '正在上传并解析…'
-    applyTask(await uploadTenderArchive(file), 1)
+    applyTask(await uploadTenderArchive(file, props.fusion), 1)
     await refreshTasks()
   } catch (error) {
     errorMessage.value = describeError(error)
@@ -106,6 +115,10 @@ async function openTask(id: string) {
   errorMessage.value = ''
   try {
     const next = await fetchBidTask(id)
+    if (Boolean(props.fusion) !== (next.mode === 'fusion')) {
+      await router.replace({ path: next.mode === 'fusion' ? '/tenders-fusion' : '/tenders', query: { id } })
+      return
+    }
     applyTask(next, next.result ? 3 : 1)
   } catch (error) {
     errorMessage.value = describeError(error)
@@ -134,8 +147,64 @@ function startOver() {
   void router.replace({ path: route.path })
 }
 
+async function navigateFusion(target: string) {
+  if (['packageNo','lotCodes','signDate'].includes(target)) {
+    stepIndex.value = 1
+    tenderPanel.value?.showLots()
+  } else {
+    stepIndex.value = 2
+    profilePanel.value?.showProfile(target === 'certificates')
+  }
+  await nextTick()
+  const el = document.getElementById('fusion-' + target)
+  el?.scrollIntoView({ block: 'center' })
+  if (el?.matches('input')) el.focus({ preventScroll: true })
+}
+
+async function checkFusion(action: 'enter' | 'check' | 'draft' = 'check') {
+  if (pending.value || !fusionForm.value || task.value?.workflowLocked) return
+  errorMessage.value = ''
+  if (lotCodes.value.length > 1) {
+    await navigateFusion('lotCodes')
+    errorMessage.value = '融合版每次支持一个分标，请返回解析确认选择'
+    return
+  }
+  busy.value = action === 'draft' ? 'draft' : 'check'
+  try {
+    if (profilePanel.value && !(await profilePanel.value.save(true))) {
+      stepIndex.value = 2
+      errorMessage.value = '企业资料尚未保存，请检查资料面板中的提示后重试'
+      return
+    }
+    const form = fusionForm.value
+    if (action === 'enter') {
+      editing.value = true
+      stepIndex.value = 3
+      await nextTick()
+      await form.check()
+      await form.showChecks()
+      if (form.hasDraft) {
+        form.showDraft()
+      } else if (form.canDraft) {
+        busy.value = 'draft'
+        await form.generateDraft()
+      }
+    } else if (action === 'draft') {
+      await form.generateDraft()
+    } else {
+      await form.check()
+      await form.showChecks()
+    }
+  } catch (error) {
+    errorMessage.value = describeError(error)
+  } finally {
+    busy.value = ''
+  }
+}
+
 async function generate() {
   if (!task.value || busy.value || task.value.workflowLocked) return
+  if (props.fusion && (!reviewing.value || pending.value || !fusionForm.value?.verified)) return
   errorMessage.value = ''
   if (task.value.tender.lots.length && !lotCodes.value.length) {
     errorMessage.value = '请先在“解析确认”中至少选择一个所投分标'
@@ -145,8 +214,11 @@ async function generate() {
   busy.value = 'generate'
   try {
     // 生成前自动保存企业资料，避免未保存的修改没进标书
-    if (profilePanel.value && !(await profilePanel.value.save(true))) return
-    const next = await generateBid(task.value.id, {
+    if (profilePanel.value && !(await profilePanel.value.save(true))) {
+      if (props.fusion) errorMessage.value = '企业资料尚未保存，请检查资料面板中的提示后重试'
+      return
+    }
+    const next = props.fusion ? await fusionForm.value!.generate() : await generateBid(task.value.id, {
       lotCodes: lotCodes.value,
       packageNo: packageNo.value,
       signDate: signDate.value,
@@ -194,6 +266,10 @@ watch(() => route.query.id, (id) => {
 })
 
 function goStep(index: number) {
+  if (props.fusion && index === 3 && stepIndex.value === 2 && !task.value?.workflowLocked) {
+    void checkFusion('enter')
+    return
+  }
   if (index <= maxStep.value || index <= stepIndex.value) stepIndex.value = index
 }
 
@@ -210,8 +286,8 @@ onMounted(async () => {
 <template>
   <div>
     <PageHeader
-      title="AI标书生成"
-      description="上传招标文件、文件夹或压缩包（支持压缩包套压缩包），由本地规则算法解析并生成带多级目录的 Word 投标文件，全程不调用大模型接口；生成后自动对照评分标准自查，并校验证件有效期。"
+      :title="fusion ? '标书生成（融合版）' : 'AI标书生成'"
+      :description="fusion ? '上传一个标包的招标材料，确认本项目原表、填报值和证件后生成 Word。' : '上传招标文件、文件夹或压缩包（支持压缩包套压缩包），由本地规则算法解析并生成带多级目录的 Word 投标文件，全程不调用大模型接口；生成后自动对照评分标准自查，并校验证件有效期。'"
     >
       <template #actions>
         <RouterLink to="/tenders-classic" class="rounded-md border border-border px-3 py-1.5 text-[12px] text-muted-foreground hover:border-primary hover:text-primary">
@@ -238,7 +314,7 @@ onMounted(async () => {
             index === stepIndex ? 'border-primary bg-primary/5' : 'border-border bg-card',
             index <= maxStep ? 'cursor-pointer hover:border-primary/60' : 'cursor-not-allowed opacity-55',
           ]"
-          :disabled="index > maxStep"
+          :disabled="index > maxStep || (fusion && (!!busy || fusionForm?.uploading || (index === 3 && pending)))"
           @click="goStep(index)"
         >
           <span
@@ -256,7 +332,7 @@ onMounted(async () => {
       </li>
     </ol>
 
-    <p v-if="errorMessage" role="alert" class="mb-3 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700">
+    <p v-if="errorMessage && !(fusion && stepIndex >= 2)" role="alert" class="mb-3 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700">
       {{ errorMessage }}
     </p>
 
@@ -289,7 +365,7 @@ onMounted(async () => {
           <input ref="fileInput" type="file" accept=".zip,.rar,.docx,.pdf" multiple class="hidden" @change="onFileSelected">
           <input ref="folderInput" type="file" webkitdirectory multiple class="hidden" @change="onFileSelected">
         </div>
-        <ul class="mt-4 grid grid-cols-1 gap-2 text-[12px] text-muted-foreground md:grid-cols-2">
+        <ul v-if="!fusion" class="mt-4 grid grid-cols-1 gap-2 text-[12px] text-muted-foreground md:grid-cols-2">
           <li class="rounded-md border border-border p-2.5"><b class="text-foreground">按客户格式生成</b>：目录顺序、条目名称取自招标文件第六章“投标文件格式目录”，不适用项自动标注。</li>
           <li class="rounded-md border border-border p-2.5"><b class="text-foreground">评分标准自查</b>：逐条抽取商务 / 技术评分细则，生成后核对每个评分项的响应章节与可得档位。</li>
           <li class="rounded-md border border-border p-2.5"><b class="text-foreground">证件效期校验</b>：身份证、营业执照及各类证书按投标截止日和投标有效期校验是否过期。</li>
@@ -309,7 +385,7 @@ onMounted(async () => {
               <span class="block truncate font-medium">{{ item.projectName || item.archiveName }}</span>
               <span class="block truncate text-[11px] text-muted-foreground">
                 {{ item.tenderNo }} · {{ item.updatedAt.replace('T', ' ') }} ·
-                {{ item.status === 'generated' ? `已生成（约 ${item.estimatedPages} 页）` : '已解析，待生成' }}
+                {{ item.status === 'generated' ? (fusion ? '已生成原表' : `已生成（约 ${item.estimatedPages} 页）`) : '已解析，待生成' }}
               </span>
             </button>
             <button type="button" class="rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive" title="删除记录" @click="removeTask(item.id)">
@@ -319,29 +395,37 @@ onMounted(async () => {
           <li v-if="!tasks.length" class="py-6 text-center text-[12px] text-muted-foreground">还没有生成记录</li>
         </ul>
       </Panel>
-      <Panel title="历史标书库" subtitle="导入公司往期投标文件，生成时按评分点复用同类章节（自动替换为本项目名称）。">
+      <Panel v-if="!fusion" title="历史标书库" subtitle="导入公司往期投标文件，生成时按评分点复用同类章节（自动替换为本项目名称）。">
         <BidGenCorpusPanel />
       </Panel>
     </div>
 
     <!-- 2 解析确认 -->
     <Panel v-if="task" v-show="stepIndex === 1" :title="`解析结果 · ${task.archiveName}`">
-      <BidGenTenderPanel v-model:lot-codes="lotCodes" v-model:package-no="packageNo" v-model:sign-date="signDate" :task="task" />
+      <BidGenTenderPanel ref="tenderPanel" v-model:lot-codes="lotCodes" v-model:package-no="packageNo" v-model:sign-date="signDate" :task="task" />
     </Panel>
 
     <!-- 3 企业资料 -->
-    <Panel v-if="task" v-show="stepIndex === 2" title="投标人企业资料与证件库" subtitle="根据投标资料库中的已有数据自动匹配；未匹配到的内容再手动补充，生成标书时使用当前资料。">
+    <Panel v-if="task" v-show="stepIndex === 2" :title="fusion ? '确认投标企业与资料' : '投标人企业资料与证件库'"
+      :subtitle="fusion ? '确认投标主体，按需补充资料。下一步自动保存企业资料并检查原件，缺项可在预览时补齐。' : '根据投标资料库中的已有数据自动匹配；未匹配到的内容再手动补充，生成标书时使用当前资料。'">
       <BidGenProfilePanel
         ref="profilePanel"
+        :key="fusion ? task.id : 'classic'"
+        :fusion="fusion"
         :task-id="task.id"
         :bid-deadline="task.tender.bidDeadline"
         :validity-end="task.tender.validityEnd"
+        @changed="fusionForm?.invalidate()"
         @checked="certificateCheck = $event"
       />
     </Panel>
 
+    <div v-if="fusion && task" v-show="reviewing">
+      <FusionFormPanel @navigate="navigateFusion" :key="task.id" ref="fusionForm" :task="task" :lot-codes="lotCodes" :package-no="packageNo" :sign-date="signDate" :busy="!!busy" />
+    </div>
+
     <!-- 4 结果 -->
-    <div v-if="task?.result" v-show="stepIndex === 3">
+    <div v-if="task?.result" v-show="stepIndex === 3 && !reviewing">
       <div v-if="task.recordId" class="mb-3 flex flex-wrap items-center gap-3 rounded-lg border border-border bg-card p-3 text-[12px]">
         <span>任务状态：<b>{{ TASK_STATUS_LABEL[task.workflowStatus as TaskStatus] || task.workflowStatus }}</b></span>
         <span>{{ task.versionConfirmed ? '当前版本已确认' : '请检查文件、补充资料后确认当前版本' }}</span>
@@ -354,14 +438,26 @@ onMounted(async () => {
 
     <!-- 底部操作 -->
     <div v-if="task && stepIndex > 0" class="sticky bottom-0 z-10 mt-4 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card/95 px-3 py-2 backdrop-blur">
-      <button type="button" class="inline-flex items-center gap-1 rounded-md border border-border px-3 py-1.5 text-[12px] hover:border-primary" @click="stepIndex -= 1">
+      <p v-if="errorMessage && fusion && stepIndex >= 2" role="alert" class="max-h-24 w-full overflow-auto whitespace-pre-line text-xs text-red-700">{{ errorMessage }}</p>
+      <button type="button" :disabled="fusion && (!!busy || fusionForm?.uploading)" class="inline-flex items-center gap-1 rounded-md border border-border px-3 py-1.5 text-[12px] hover:border-primary" @click="stepIndex -= 1">
         <ArrowLeft class="size-3.5" />上一步
       </button>
-      <span v-if="certificateIssues && stepIndex >= 2" class="text-[12px] text-red-600">
+      <span v-if="!fusion && certificateIssues && stepIndex >= 2" class="text-[12px] text-red-600">
         证件库有 {{ certificateIssues }} 项过期或缺失，建议先处理；仍可继续生成。
       </span>
+      <template v-if="reviewing">
+        <button type="button" class="rounded-md border px-3 py-1.5 text-sm disabled:opacity-50" :disabled="pending || task.workflowLocked" @click="checkFusion()">{{ busy === 'check' ? '核对中…' : '重新核对' }}</button>
+        <button type="button" class="text-xs text-primary underline" @click="fusionForm?.showChecks()">{{ fusionForm?.status }}</button>
+        <button type="button" class="rounded-md border border-primary px-3 py-1.5 text-sm text-primary disabled:opacity-50"
+          :disabled="pending || task.workflowLocked || !fusionForm?.canDraft" @click="checkFusion('draft')">{{ busy === 'draft' ? '生成草稿中…' : fusionForm?.hasDraft ? '更新预览草稿' : '生成预览草稿' }}</button>
+        <button v-if="task.result" type="button" class="text-xs text-primary" :disabled="pending" @click="editing = false">查看已生成版本</button>
+      </template>
       <span class="flex-1" />
-      <template v-if="stepIndex === 3 && task.recordId && !task.workflowLocked">
+      <button v-if="fusion && stepIndex === 2" type="button" :disabled="pending && !task.workflowLocked"
+        class="inline-flex items-center gap-2 rounded-md bg-primary px-4 py-2 text-sm text-primary-foreground disabled:opacity-50" @click="goStep(3)">
+        {{ pending ? '正在处理企业资料…' : task.workflowLocked ? '查看已生成版本' : '下一步 · 预览与核对' }}<ArrowRight class="size-4" />
+      </button>
+      <template v-if="stepIndex === 3 && !reviewing && task.recordId && !task.workflowLocked">
         <button type="button" class="rounded-md border border-primary px-3 py-1.5 text-[12px] text-primary disabled:opacity-50"
           :disabled="Boolean(busy) || task.versionConfirmed" @click="confirmVersion">
           {{ busy === 'confirm' ? '正在确认…' : task.versionConfirmed ? '当前版本已确认' : '已检查，确认当前版本' }}
@@ -377,16 +473,17 @@ onMounted(async () => {
         class="inline-flex items-center gap-1 rounded-md border border-primary px-3 py-1.5 text-[12px] text-primary hover:bg-primary/5"
         @click="stepIndex = 2"
       >
-        下一步：企业资料与证件<ArrowRight class="size-3.5" />
+        {{ fusion ? '下一步 · 资料匹配与补充' : '下一步：企业资料与证件' }}<ArrowRight class="size-3.5" />
       </button>
       <button
         type="button"
         class="inline-flex items-center gap-1.5 rounded-md bg-primary px-4 py-1.5 text-[13px] text-primary-foreground disabled:opacity-50"
-        :disabled="Boolean(busy) || task.workflowLocked"
+        :disabled="Boolean(busy) || task.workflowLocked || (fusion && (!fusionForm?.verified || pending))"
+        v-if="!fusion || reviewing"
         @click="generate"
       >
         <Sparkles class="size-4" />
-        {{ task.workflowLocked ? '当前版本已锁定' : busy === 'generate' ? '正在生成…' : task.result ? '按当前资料重新生成' : '生成投标文件' }}
+        {{ task.workflowLocked ? '当前版本已锁定' : busy === 'generate' ? '正在生成…' : fusion ? '正式生成 Word' : task.result ? '按当前资料重新生成' : '生成投标文件' }}
       </button>
     </div>
   </div>

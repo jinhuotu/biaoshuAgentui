@@ -58,7 +58,7 @@ function canSeeNavItem(
   if (it.adminOnly && !admin) return false
   if (admin) return true
   if (!menus || menus.length === 0) return it.href === '/'
-  if (['/tenders/workbench', '/tender-package', '/tender-package-wizard'].includes(it.href) && menus.includes('/tenders')) return true
+  if (['/tenders-fusion', '/tenders/workbench', '/tender-package', '/tender-package-wizard'].includes(it.href) && menus.includes('/tenders')) return true
   if (menus.includes(it.href)) return true
   if (isQuotePath(it.href) && QUOTE_FAMILY.some((h) => menus.includes(h))) return true
   return false
@@ -110,6 +110,7 @@ export function canAccessPath(
     )
   }
 
+  if (path === '/tenders-classic') return !!menus?.includes('/tenders')
   const exact = flattenNavItems().find((it) => it.href === path)
   if (exact) return canSeeNavItem(exact, admin, menus)
   if (!menus || menus.length === 0) return path === '/'
@@ -132,6 +133,7 @@ export const NAV_GROUPS: NavGroup[] = [
       { href: '/approval', label: '审批流程', icon: BadgeCheck },
       { href: '/knowledge', label: '知识库', icon: LibraryBig },
       { href: '/tenders', label: 'AI标书生成', icon: FileText },
+      { href: '/tenders-fusion', label: '标书生成（融合版）', icon: FileText },
       { href: '/tenders/workbench', label: '技术标工作台', icon: ClipboardList },
       { href: '/tender-package', label: '压缩包标书（高级模式）', icon: FolderOpen },
       { href: '/tender-qa', label: 'AI标书评分', icon: FileSearch },
@@ -181,6 +183,7 @@ export const PRIMARY_NAV_HREFS = [
   '/tender-tasks',
   '/approval',
   '/tenders',
+  '/tenders-fusion',
   '/tender-qa',
   QUOTE_NAV_HREF,
   '/knowledge',
@@ -196,6 +199,7 @@ export const NAV_ITEM_DESC: Record<string, string> = {
   '/approval': '待审、已审与我发起的申请',
   '/knowledge': '文档入库、检索与预览',
   '/tenders': '上传招标压缩包，本地算法生成并自查',
+  '/tenders-fusion': '按本包原表填报并装配已确认证件',
   '/tender-package': '压缩包全流程高级操作',
   '/tender-qa': '对照邀请书给生成稿或终稿打分',
   [QUOTE_NAV_HREF]: '造价、报价与控制预算一站生成',

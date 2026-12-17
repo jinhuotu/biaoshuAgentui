@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { AlertTriangle, FileArchive, FileText, FileSignature, File as FileIcon } from 'lucide-vue-next'
-import type { BidTask, TenderCriterion, TreeEntry } from '@/lib/bid-gen-api'
+import type { BidTask, TenderCriterion, TreeEntry, ScoreGroup } from '@/lib/bid-gen-api'
 
 const props = defineProps<{ task: BidTask }>()
 const lotCodes = defineModel<string[]>('lotCodes', { required: true })
@@ -46,17 +46,19 @@ const selectedCategories = computed(
     .map((lot) => lot.scoringCategory || lot.category)),
 )
 const criteriaGroups = computed(() => {
-  const groups: { title: string; applicable: boolean; items: TenderCriterion[]; maxScore: number }[] = []
+  const groups: { title: string; summary?: ScoreGroup; applicable: boolean; items: TenderCriterion[]; maxScore: number }[] = []
   for (const criterion of tender.value.criteria) {
-    const title = criterion.volume === 'business' ? '商务评分标准'
+    const summary = tender.value.scoreGroups?.find(s => s.volume === criterion.volume && s.sourcePath === criterion.sourcePath)
+    const title = summary ? { business: '商务标', technical: '技术标', comprehensive: '综合标' }[criterion.volume]
+      : criterion.volume === 'business' ? '商务评分标准'
       : `技术评分标准${criterion.category ? ` · ${criterion.category}` : ''}`
-    let group = groups.find((entry) => entry.title === title)
+    let group = groups.find((entry) => entry.title === title && entry.summary === summary)
     if (!group) {
       const applicable =
-        criterion.volume === 'business' ||
+        !criterion.category || criterion.volume === 'business' ||
         !selectedCategories.value.size ||
         selectedCategories.value.has(criterion.category)
-      group = { title, applicable, items: [], maxScore: 0 }
+      group = { title, summary, applicable, items: [], maxScore: 0 }
       groups.push(group)
     }
     group.items.push(criterion)
@@ -64,6 +66,8 @@ const criteriaGroups = computed(() => {
   }
   return groups
 })
+
+defineExpose({ showLots: () => { activeTab.value = 'lots' } })
 
 function formatSize(bytes: number) {
   if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`
@@ -99,7 +103,7 @@ function categoryChecked(category: string) {
       </p>
     </div>
     <p
-      v-for="warning in tender.warnings"
+      v-for="warning in tender.warnings.filter(w => task.mode !== 'fusion' || !w.includes('将按通用'))"
       :key="warning"
       class="flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-3 py-1.5 text-[12px] text-amber-800"
     >
@@ -120,15 +124,15 @@ function categoryChecked(category: string) {
     </div>
 
     <!-- 所投分标 -->
-    <div v-show="activeTab === 'lots'" class="space-y-3">
+    <div id="fusion-lotCodes" v-show="activeTab === 'lots'" class="space-y-3">
       <div class="flex flex-wrap items-end gap-4 text-[12px]">
         <label class="block">
           <span class="mb-1 block text-muted-foreground">包号</span>
-          <input v-model="packageNo" class="w-32 rounded-md border border-border bg-background px-2.5 py-1.5 focus:border-primary focus:outline-none" placeholder="如 包1">
+          <input id="fusion-packageNo" v-model="packageNo" class="w-32 rounded-md border border-border bg-background px-2.5 py-1.5 focus:border-primary focus:outline-none" placeholder="如 包1">
         </label>
         <label class="block">
-          <span class="mb-1 block text-muted-foreground">投标文件落款日期（留空则自动取投标截止日或今天）</span>
-          <input v-model="signDate" type="date" class="rounded-md border border-border bg-background px-2.5 py-1.5 focus:border-primary focus:outline-none">
+          <span class="mb-1 block text-muted-foreground">{{ task.mode === 'fusion' ? '投标文件签署日期（必填）' : '投标文件落款日期（留空则自动取投标截止日或今天）' }}</span>
+          <input id="fusion-signDate" v-model="signDate" type="date" class="rounded-md border border-border bg-background px-2.5 py-1.5 focus:border-primary focus:outline-none">
         </label>
         <span class="pb-1.5 text-muted-foreground">已选 {{ lotCodes.length }} 个分标</span>
       </div>
@@ -191,11 +195,25 @@ function categoryChecked(category: string) {
       <p v-for="(weights, category) in tender.scoringWeights" :key="category" class="text-[12px] text-muted-foreground">
         {{ category }}权重（技术 / 商务 / 价格）{{ weights.technical }} : {{ weights.business }} : {{ weights.price }}
       </p>
-      <details v-for="group in criteriaGroups" :key="group.title" class="overflow-hidden rounded-lg border border-border bg-card" :open="group.applicable">
+      <details v-for="group in criteriaGroups" :key="group.title + group.summary?.sourcePath" class="overflow-hidden rounded-lg border border-border bg-card" :open="group.applicable">
         <summary class="cursor-pointer bg-muted/50 px-3 py-1.5 text-[12px] font-medium">
-          {{ group.title }} · {{ group.items.length }} 项 · 正向分值合计 {{ group.maxScore }}
+          {{ group.title }} · {{ group.items.length }} 项
+          <template v-if="group.summary">
+            <span v-if="group.summary.total != null"> · 整组 {{ group.summary.total }} 分</span>
+            <span v-if="group.summary.method === 'overall'"> · 整体评审，不分摊单项分值</span>
+          </template>
+          <span v-else> · 正向分值合计 {{ group.maxScore }}</span>
           <span v-if="!group.applicable" class="ml-2 font-normal text-muted-foreground">（本次未投该品类，不参与自查）</span>
         </summary>
+        <div v-if="group.summary" class="space-y-1 break-all px-3 py-2 text-xs">
+          <details class="text-muted-foreground">
+            <summary class="cursor-pointer">{{ group.summary.sourcePath }} · 表 {{ group.summary.source.table }} 第 {{ group.summary.source.row }} 行</summary>
+            {{ group.summary.source.cells.join(' ｜ ') }}
+          </details>
+          <p v-if="group.summary.condition" class="text-amber-800">{{ group.summary.condition }}
+            <span v-if="group.summary.conditionSource">（表 {{ group.summary.conditionSource.table }} 第 {{ group.summary.conditionSource.row }} 行）</span>
+          </p>
+        </div>
         <table class="w-full text-[12px]">
           <thead class="text-muted-foreground">
             <tr>
@@ -209,16 +227,32 @@ function categoryChecked(category: string) {
             <tr v-for="criterion in group.items" :key="criterion.criterionId" class="border-t border-border align-top">
               <td class="px-2 py-1.5 text-muted-foreground">{{ criterion.group }}</td>
               <td class="px-2 py-1.5 font-medium">{{ criterion.factor }}</td>
-              <td class="px-2 py-1.5">{{ criterion.maxScore === null ? '—' : criterion.minScore === null ? `${criterion.maxScore}` : `${criterion.minScore} ~ ${criterion.maxScore}` }}</td>
+              <td class="px-2 py-1.5">
+                <span v-if="criterion.details?.method === 'overall'">整体评审</span>
+                <span v-else-if="criterion.details?.method === 'fixed'">固定 {{ criterion.details.fixedScore }} 分</span>
+                <span v-else>{{ criterion.maxScore === null ? '—' : criterion.minScore === null ? `${criterion.maxScore}` : `${criterion.minScore} ~ ${criterion.maxScore}` }}</span>
+              </td>
               <td class="whitespace-pre-line px-2 py-1.5 leading-relaxed">
                 {{ criterion.rule }}
-                <p v-if="criterion.sourcePath" class="mt-1 text-[11px] text-muted-foreground" :title="criterion.sourcePath">
+                <details v-if="criterion.details" class="mt-1 break-all text-[11px] text-muted-foreground">
+                  <summary class="cursor-pointer">原表依据 {{ criterion.details.clause }} · {{ criterion.sourcePath }}</summary>
+                  <p v-for="loc in criterion.details.sources" :key="loc.block + '-' + loc.row">表 {{ loc.table }} 第 {{ loc.row }} 行 · {{ loc.cells.join(' ｜ ') }}</p>
+                </details>
+                <p v-else-if="criterion.sourcePath" class="mt-1 text-[11px] text-muted-foreground" :title="criterion.sourcePath">
                   来源 {{ criterion.sourcePath.split('/').pop() }}
                 </p>
               </td>
             </tr>
           </tbody>
         </table>
+      </details>
+      <details v-if="tender.vetoConditions?.length" class="rounded-lg border border-amber-300 p-3 text-xs">
+        <summary class="cursor-pointer font-medium text-amber-800">否决投标情形 · {{ tender.vetoConditions.length }} 条</summary>
+        <ol class="list-inside list-decimal space-y-2 pt-2">
+          <li v-for="entry in tender.vetoConditions" :key="entry.sourcePath + entry.block">{{ entry.rule }}
+            <small class="block break-all text-muted-foreground">{{ entry.sourcePath }} · 内容块 {{ entry.block }}–{{ entry.endBlock }}</small>
+          </li>
+        </ol>
       </details>
       <p v-if="!tender.criteria.length" class="text-[12px] text-muted-foreground">未识别到评分标准表。</p>
     </div>
@@ -232,26 +266,45 @@ function categoryChecked(category: string) {
             <th class="w-[70px] px-2 py-1.5 text-left font-medium">序号</th>
             <th class="px-2 py-1.5 text-left font-medium">条目</th>
             <th class="w-[110px] px-2 py-1.5 text-left font-medium">处理方式</th>
-            <th class="w-[260px] px-2 py-1.5 text-left font-medium">投标工具上传端口</th>
+            <th class="w-[40%] px-2 py-1.5 text-left font-medium">{{ task.mode === 'fusion' ? '对应原件与依据' : '投标工具上传端口' }}</th>
           </tr>
         </thead>
         <tbody>
-          <tr v-for="item in tender.formatItems" :key="item.volume + item.number" class="border-t border-border">
+          <tr v-for="item in tender.formatItems" :key="item.volume + item.number + item.details?.sourcePath" class="border-t border-border align-top">
             <td class="px-2 py-1.5 text-muted-foreground">{{ item.volume }}</td>
-            <td class="px-2 py-1.5">{{ item.number }}</td>
+            <td class="px-2 py-1.5">{{ item.details?.originalNumber || item.number }}</td>
             <td class="px-2 py-1.5" :style="{ paddingLeft: `${8 + (item.level - 1) * 16}px` }">{{ item.title }}</td>
             <td class="px-2 py-1.5">
-              <span v-if="item.notApplicable" class="text-muted-foreground">标注不适用</span>
+              <template v-if="item.details">
+                <p>{{ { excluded: '不适用', conditional: '条件适用', required: '必交' }[item.details.applicability] }}</p>
+                <span v-if="!item.notApplicable" class="text-muted-foreground">{{ item.details.mode === 'draft' ? '允许自拟' : '原格式填报' }}</span>
+              </template>
+              <span v-else-if="item.notApplicable" class="text-muted-foreground">标注不适用</span>
               <span v-else-if="item.submissionMode === 'tool_generated'" class="text-muted-foreground">投标工具自动生成</span>
               <span v-else-if="item.submissionMode === 'conditional_deviation'" class="text-muted-foreground">有偏差时提交</span>
               <span v-else-if="item.volume === '价格文件'" class="text-muted-foreground">投标工具在线填报</span>
               <span v-else class="text-emerald-700">生成正文</span>
             </td>
-            <td class="px-2 py-1.5 text-muted-foreground">{{ item.port }}</td>
+            <td class="break-words px-2 py-1.5 text-muted-foreground">
+              <template v-if="item.details">
+                <details>
+                  <summary class="cursor-pointer">
+                    <span v-if="item.details.bodyBlock">{{ item.details.bodyTitle }} · 原件第 {{ item.details.bodyBlock }} 块{{ item.details.hasTable ? ' · 含表格' : '' }}</span>
+                    <span v-else class="text-red-700">未定位正文，请核对原件</span>
+                  </summary>
+                  <p class="break-all">{{ item.details.sourcePath }} · {{ item.details.chapter }}</p>
+                  <p v-if="item.details.notice">须知第 {{ item.details.notice.block }} 块 · {{ item.details.notice.text }}</p>
+                  <p v-for="(line, i) in item.details.preview" :key="i">{{ line }}</p>
+                  <p v-for="line in item.details.attachments" :key="line">{{ line }}</p>
+                </details>
+                <p v-if="item.details.basis" class="text-amber-800">{{ item.details.basis }}</p>
+              </template>
+              <span v-else>{{ item.port }}</span>
+            </td>
           </tr>
         </tbody>
       </table>
-      <p v-if="!tender.formatItems.length" class="p-3 text-[12px] text-muted-foreground">未识别到格式目录，将按通用货物类投标文件结构编排。</p>
+      <p v-if="!tender.formatItems.length" class="p-3 text-[12px] text-muted-foreground">{{ task.mode === 'fusion' ? '未定位格式目录，请核对本包的 Word 格式章或独立表单。' : '未识别到格式目录，将按通用货物类投标文件结构编排。' }}</p>
     </div>
 
     <!-- 技术规范书 -->

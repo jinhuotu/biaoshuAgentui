@@ -373,7 +373,7 @@ const envPlaceholder = computed(() =>
         </h1>
         <p class="mt-1 text-[12px] text-text-secondary max-w-3xl">
           登记可供对话 / 场景智能体 / 工作流调用的工具服务（MCP）。内置示例可用
-          <code class="px-1 rounded bg-bg-base border border-hairline">poetry run python scripts/seed_mcp_utility.py</code>
+          <code class="px-1 rounded bg-bg-base border border-hairline">poetry run python scripts/seed/seed_mcp_utility.py</code>
           注册「时间 / 天气」。保存后会自动探测并缓存工具；stdio 首次拉包可能需等待。
         </p>
       </div>

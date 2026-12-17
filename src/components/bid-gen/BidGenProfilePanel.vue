@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { AlertTriangle, CheckCircle2, Database, FileImage, Plus, RefreshCw, Save, ShieldCheck, Trash2, Upload } from 'lucide-vue-next'
 import BidGenRowEditor, { type RowColumn } from './BidGenRowEditor.vue'
 import {
@@ -16,8 +16,8 @@ import {
   type LibrarySuggestion,
 } from '@/lib/bid-gen-api'
 
-const props = defineProps<{ taskId: string; bidDeadline: string; validityEnd: string }>()
-const emit = defineEmits<{ saved: []; checked: [check: CertificateCheck] }>()
+const props = defineProps<{ taskId: string; bidDeadline: string; validityEnd: string; fusion?: boolean }>()
+const emit = defineEmits<{ changed: []; saved: []; checked: [check: CertificateCheck] }>()
 
 type FieldDef = { key: string; label: string; wide?: boolean; multiline?: boolean; placeholder?: string }
 
@@ -145,12 +145,21 @@ const libraryMatch = ref<LibraryMatch | null>(null)
 const categories = ref<CertificateCategory[]>([])
 const check = ref<CertificateCheck | null>(null)
 const activeTab = ref<(typeof TABS)[number]['key']>('base')
+const expanded = ref(!props.fusion)
+function showTab(tab: typeof activeTab.value) {
+  expanded.value = true
+  activeTab.value = tab
+}
 const loading = ref(true)
 const saving = ref(false)
 const message = ref('')
 const errorMessage = ref('')
 const systemsText = ref('')
 const uploadingId = ref('')
+
+watch([profile, systemsText], () => {
+  if (!loading.value && !saving.value) emit('changed')
+}, { deep: true, flush: 'sync' })
 
 const checkById = computed(() => new Map((check.value?.items ?? []).map((item) => [item.id, item])))
 const blockingCount = computed(() => (check.value ? check.value.summary.expired + check.value.missing.length : 0))
@@ -164,14 +173,29 @@ function fieldSource(section: string, key: string): string {
   return (libraryMatch.value?.sources[`${section}.${key}`] ?? []).map((source) => source.name || source.title).join('、')
 }
 
-/** 资料库识别出、但与当前填写值不同的候选值（含企业主体不一致的资料） */
+// 同一文档的联系人等字段有时没有 owner，一并排除，避免跨主体采用。
+const excludedDocuments = computed(() => {
+  const ids = new Set<string>()
+  if (!props.fusion) return ids
+  const company = profile.value?.company
+  for (const [path, suggestions] of Object.entries(libraryMatch.value?.suggestions ?? {})) {
+    for (const item of suggestions) {
+      if (item.owner || (path === 'company.name' && company?.name && item.value !== company.name)
+          || (path === 'company.creditCode' && company?.creditCode && item.value !== company.creditCode)) {
+        ids.add(item.documentId)
+      }
+    }
+  }
+  return ids
+})
 function suggestionsFor(section: string, key: string): LibrarySuggestion[] {
   const current = String((profile.value as any)?.[section]?.[key] ?? '').trim()
-  return (libraryMatch.value?.suggestions?.[`${section}.${key}`] ?? []).filter((item) => item.value !== current)
+  return (libraryMatch.value?.suggestions?.[`${section}.${key}`] ?? [])
+    .filter(item => item.value !== current && !excludedDocuments.value.has(item.documentId))
 }
 
 function adoptSuggestion(section: string, key: string, value: string) {
-  if (!profile.value) return
+  if (!profile.value || !suggestionsFor(section, key).some(item => item.value === value)) return
   ;(profile.value as any)[section][key] = value
   message.value = '已采用资料库识别值，保存后生效'
 }
@@ -225,6 +249,7 @@ async function refreshLibrary() {
   if (loading.value || saving.value) return
   // 先保存当前人工补充，重新读取资料库时由服务端保留这些修改。
   if (profile.value && !(await save(true))) return
+  emit('changed')
   await load()
 }
 
@@ -279,7 +304,10 @@ async function onScanSelected(certificate: Certificate, event: Event) {
   }
 }
 
-defineExpose({ save })
+defineExpose({
+  save, pending: computed(() => loading.value || saving.value || !!uploadingId.value),
+  showProfile: (certificates: boolean) => showTab(certificates ? 'certificates' : 'base'),
+})
 onMounted(load)
 </script>
 
@@ -294,7 +322,7 @@ onMounted(load)
       <div class="mb-3 rounded-md border border-primary/20 bg-primary/5 px-3 py-2.5 text-[12px]">
         <div class="flex flex-wrap items-center gap-2">
           <Database class="size-4 shrink-0 text-primary" />
-          <span class="font-medium">根据投标资料库自动匹配</span>
+          <span class="font-medium">{{ fusion ? profile.company.name || '请补充投标人名称' : '根据投标资料库自动匹配' }}</span>
           <span v-if="libraryMatch?.documentCount" class="text-muted-foreground">
             已读取 {{ libraryMatch.documentCount }} 份资料，匹配 {{ libraryMatch.matchedCount }} 项内容
           </span>
@@ -305,13 +333,36 @@ onMounted(load)
             <RefreshCw class="size-3.5" />重新匹配
           </button>
         </div>
-        <p class="mt-1.5 text-muted-foreground">四个页签优先带入资料库中的已有内容；未匹配到的项目请手动补充，已修改的内容会保留。</p>
+        <p v-if="!fusion" class="mt-1.5 text-muted-foreground">四个页签优先带入资料库中的已有内容；未匹配到的项目请手动补充，已修改的内容会保留。</p>
+        <p v-else-if="excludedDocuments.size" class="mt-2 text-amber-700">已隐藏 {{ excludedDocuments.size }} 份主体不一致资料的候选值。请在资料库核实归属。</p>
         <p v-if="libraryMatch?.pendingCount" class="mt-1 text-amber-700">{{ libraryMatch.pendingCount }} 份资料尚无可用识别文字；原件已匹配，相关字段可等待资料库识别完成后重新匹配或手动补充。</p>
         <details v-if="libraryMatch?.warnings.length" class="mt-2 text-amber-700">
           <summary class="cursor-pointer">{{ libraryMatch.warnings.length }} 项匹配结果需要核对</summary>
-          <ul class="mt-1 list-inside list-disc space-y-1"><li v-for="warning in libraryMatch.warnings" :key="warning">{{ warning }}</li></ul>
+          <ul class="mt-1 list-inside list-disc space-y-1"><li v-for="warning in libraryMatch.warnings" :key="warning">{{ fusion ? warning.replace(/；识别结果已列在对应字段下.*$/, '，请核对资料归属。') : warning }}</li></ul>
         </details>
       </div>
+      <section v-if="fusion" class="mb-4 divide-y rounded-lg border text-sm">
+        <div v-if="check" class="flex items-center gap-3 p-3">
+          <AlertTriangle v-if="blockingCount" class="size-4 shrink-0 text-amber-600" />
+          <ShieldCheck v-else class="size-4 shrink-0 text-primary" />
+          <div class="min-w-0 flex-1">
+            <strong>证件库检查</strong>
+            <span class="ml-2 text-xs text-muted-foreground">本项目所需附件在下一步核对</span>
+            <p v-for="item in check.items.filter(i => i.status === 'expired')" :key="item.id" class="mt-1 text-xs text-red-700">
+              {{ item.categoryLabel }} · {{ item.message }}
+            </p>
+            <p v-if="check.missing.length" class="mt-1 text-xs text-amber-700">缺少 {{ check.missing.map(i => i.categoryLabel).join('、') }}</p>
+            <p v-if="check.summary.unknown" class="mt-1 text-xs text-amber-700">{{ check.summary.unknown }} 份证件未登记有效期</p>
+          </div>
+          <button type="button" class="shrink-0 text-primary" @click="showTab('certificates')">查看证件</button>
+        </div>
+        <div class="flex flex-wrap items-center gap-3 p-3">
+          <span class="flex-1">企业资料</span>
+          <button v-for="tab in TABS.slice(0, 3)" :key="tab.key" type="button" class="text-primary" @click="showTab(tab.key)">{{ tab.label }}</button>
+          <button type="button" class="rounded border px-3 py-1" :aria-expanded="expanded" @click="expanded = !expanded">{{ expanded ? '收起资料' : '展开全部资料' }}</button>
+        </div>
+      </section>
+      <fieldset v-show="expanded" class="min-w-0" :disabled="fusion && (saving || !!uploadingId)">
       <div class="mb-3 flex flex-wrap items-center gap-2">
         <button
           v-for="tab in TABS"
@@ -340,7 +391,7 @@ onMounted(load)
         </button>
       </div>
       <!-- 基本信息 -->
-      <div v-show="activeTab === 'base'" class="space-y-4">
+      <div id="fusion-profile" v-show="activeTab === 'base'" class="space-y-4">
         <div class="grid grid-cols-1 gap-x-4 gap-y-2.5 md:grid-cols-2">
           <label v-for="field in COMPANY_FIELDS" :key="field.key" class="block text-[12px]" :class="field.wide ? 'md:col-span-2' : ''">
             <span class="mb-1 flex flex-wrap items-center gap-x-2 text-muted-foreground">
@@ -499,7 +550,7 @@ onMounted(load)
       </div>
 
       <!-- 证件库 -->
-      <div v-show="activeTab === 'certificates'" class="space-y-3">
+      <div id="fusion-certificates" v-show="activeTab === 'certificates'" class="space-y-3">
         <div
           v-if="check"
           class="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-md border px-3 py-2 text-[12px]"
@@ -587,10 +638,11 @@ onMounted(load)
             <CheckCircle2 class="size-3.5" />保存并重新校验
           </button>
           <span class="text-[11px] text-muted-foreground">
-            过期证件不会计入评分自查的得分支撑；上传的图片扫描件会自动贴入标书对应章节，未上传的章节保留虚线粘贴框。
+            {{ fusion ? '请在下一步核对证明材料并绑定到原表。' : '过期证件不会计入评分自查的得分支撑；上传的图片扫描件会自动贴入标书对应章节，未上传的章节保留虚线粘贴框。' }}
           </span>
         </div>
       </div>
+      </fieldset>
     </template>
   </div>
 </template>

@@ -10,6 +10,7 @@ import {
   type CertificateStatus,
   type ScoreCheckItem,
   type ScoreStatus,
+  type ReviewItem,
 } from '@/lib/bid-gen-api'
 
 const props = defineProps<{ task: BidTask; recordId?: string }>()
@@ -56,11 +57,13 @@ const downloading = ref('')
 const errorMessage = ref('')
 let previewToken = 0
 
-const result = computed(() => props.task.result!)
-const hasScoreResults = computed(() => result.value.scoreCheck.available ?? !!result.value.scoreCheck.items.length)
-const wordFiles = computed(() => result.value.files.filter((file) => file.name.endsWith('.docx')))
+const snapshot = computed(() => props.task.result!)
+const result = computed(() => 'scoreCheck' in snapshot.value ? snapshot.value : null)
+const fusion = computed(() => props.task.mode === 'fusion')
+const hasScoreResults = computed(() => result.value?.scoreCheck.available ?? !!result.value?.scoreCheck.items.length)
+const wordFiles = computed(() => snapshot.value.files.filter((file) => file.name.endsWith('.docx')))
 const scoreItems = computed<ScoreCheckItem[]>(() =>
-  result.value.scoreCheck.items.filter((item) => scoreFilter.value === 'all' || item.status === scoreFilter.value),
+  (result.value?.scoreCheck.items ?? []).filter((item) => scoreFilter.value === 'all' || item.status === scoreFilter.value),
 )
 const scoreGroups = computed(() => {
   const groups: { title: string; items: ScoreCheckItem[] }[] = []
@@ -73,8 +76,8 @@ const scoreGroups = computed(() => {
   return groups
 })
 const reviewGroups = computed(() => {
-  const groups = new Map<string, typeof result.value.reviewItems>()
-  for (const item of result.value.reviewItems) {
+  const groups = new Map<string, ReviewItem[]>()
+  for (const item of result.value?.reviewItems ?? []) {
     const key = `${item.spec}（固化ID ${item.fixedId}）`
     groups.set(key, [...(groups.get(key) ?? []), item])
   }
@@ -108,13 +111,14 @@ async function renderPreview() {
   const host = previewHost.value
   if (!host || !previewFile.value) return
   const token = ++previewToken
+  host.replaceChildren()
   previewState.value = 'loading'
   previewError.value = ''
   try {
     const blob = await fetchBidFileBlob(props.task.id, previewFile.value, props.recordId)
     if (token !== previewToken) return
-    host.innerHTML = ''
-    await renderAsync(blob, host, undefined, {
+    const rendered = document.createElement('div')
+    await renderAsync(blob, rendered, undefined, {
       className: 'bid-docx',
       inWrapper: true,
       breakPages: true,
@@ -124,7 +128,10 @@ async function renderPreview() {
       renderHeaders: true,
       renderFooters: true,
     })
-    if (token === previewToken) previewState.value = 'ready'
+    if (token === previewToken) {
+      host.replaceChildren(...Array.from(rendered.childNodes))
+      previewState.value = 'ready'
+    }
   } catch (error) {
     if (token !== previewToken) return
     previewState.value = 'error'
@@ -138,24 +145,28 @@ watch(() => [props.task.id, props.task.result?.generatedAt], () => {
   previewState.value = 'idle'
   previewError.value = ''
   errorMessage.value = ''
-  activeTab.value = 'risk'
-})
+  activeTab.value = fusion.value ? 'preview' : 'risk'
+}, { immediate: true })
 
 watch(
-  () => [activeTab.value, previewFile.value, result.value.generatedAt],
+  () => [activeTab.value, previewFile.value, snapshot.value.generatedAt],
   async ([tab]) => {
     if (tab !== 'preview') return
-    if (!previewFile.value) previewFile.value = wordFiles.value.find((file) => file.key === 'business')?.name ?? wordFiles.value[0]?.name ?? ''
+    if (!previewFile.value) {
+      previewFile.value = wordFiles.value.find((file) => file.key === 'business')?.name ?? wordFiles.value[0]?.name ?? ''
+      return
+    }
     await nextTick()
     await renderPreview()
   },
+  { immediate: true },
 )
 </script>
 
 <template>
   <div class="space-y-4">
     <!-- 概览 -->
-    <div class="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-6">
+    <div v-if="result" class="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-6">
       <div class="rounded-lg border border-border bg-card p-3">
         <p class="text-[11px] text-muted-foreground">预计页数（完整版）</p>
         <p class="mt-1 text-xl font-semibold">约 {{ result.stats.estimatedPages }} <span class="text-[12px] font-normal">页</span></p>
@@ -188,11 +199,11 @@ watch(
       <div class="mb-2 flex flex-wrap items-center gap-2 text-[12px]">
         <FileText class="size-4 text-primary" />
         <span class="font-medium">生成文件（标准 Word .docx，可直接用 Microsoft Word 打开编辑）</span>
-        <span class="text-muted-foreground">生成于 {{ result.generatedAt.replace('T', ' ') }}</span>
+        <span class="text-muted-foreground">生成于 {{ snapshot.generatedAt.replace('T', ' ') }}</span>
       </div>
       <div class="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-4">
         <button
-          v-for="file in result.files"
+          v-for="file in snapshot.files"
           :key="file.name"
           type="button"
           class="flex items-center gap-2 rounded-md border border-border px-3 py-2 text-left text-[12px] hover:border-primary hover:bg-primary/5 disabled:opacity-50"
@@ -209,12 +220,12 @@ watch(
         </button>
       </div>
       <p v-if="errorMessage" role="alert" class="mt-2 text-[12px] text-red-600">{{ errorMessage }}</p>
-      <p class="mt-2 text-[11px] text-muted-foreground">
+      <p v-if="!fusion" class="mt-2 text-[11px] text-muted-foreground">
         首次用 Word 打开时如提示“是否更新域”，选择“是”即可刷新目录页码。页数为按字数与表格行数的估算值，以 Word 实际排版为准。
       </p>
     </div>
 
-    <div class="flex flex-wrap gap-2">
+    <div v-if="!fusion" class="flex flex-wrap gap-2">
       <button
         v-for="tab in TABS"
         :key="tab.key"
@@ -228,7 +239,7 @@ watch(
     </div>
 
     <!-- 评分自查 -->
-    <div v-show="activeTab === 'score'" class="space-y-3">
+    <div v-if="result" v-show="activeTab === 'score'" class="space-y-3">
       <p v-if="!hasScoreResults" class="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-800">
         {{ task.tender.criteria.length ? '当前生成稿没有评分自查条目，请核对所投品类后重新生成。' : '未识别到可核验的评分标准，请核对招标正文和评分附件。' }}
       </p>
@@ -309,7 +320,7 @@ watch(
     </div>
 
     <!-- 目录层级 -->
-    <div v-show="activeTab === 'outline'" class="rounded-lg border border-border bg-card p-3">
+    <div v-if="result" v-show="activeTab === 'outline'" class="rounded-lg border border-border bg-card p-3">
       <p class="mb-2 text-[11px] text-muted-foreground">
         目录顺序、条目名称取自招标文件第六章“投标文件格式目录”；H1~H{{ result.stats.maxDepth }} 对应 Word 标题 1~{{ result.stats.maxDepth }}，可在 Word 导航窗格中逐级展开。
       </p>
@@ -337,7 +348,7 @@ watch(
     </div>
 
     <!-- 证件效期 -->
-    <div v-show="activeTab === 'certificates'" class="space-y-2">
+    <div v-if="result" v-show="activeTab === 'certificates'" class="space-y-2">
       <div
         class="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-md border px-3 py-2 text-[12px]"
         :class="result.certificateCheck.passed ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-red-200 bg-red-50 text-red-800'"
@@ -380,7 +391,7 @@ watch(
     </div>
 
     <!-- 风险自查与招标文件分析 -->
-    <div v-show="activeTab === 'risk'" class="grid grid-cols-1 gap-3 xl:grid-cols-2">
+    <div v-if="result" v-show="activeTab === 'risk'" class="grid grid-cols-1 gap-3 xl:grid-cols-2">
       <div class="rounded-lg border border-border bg-card p-3">
         <h4 class="mb-1 text-[12px] font-medium">废标风险自查（{{ result.riskCheck?.length ?? 0 }} 项）</h4>
         <p class="mb-2 text-[11px] text-muted-foreground">交标前逐项处理；完整内容见下载文件中的《分析与风险自查报告》。</p>
@@ -417,7 +428,7 @@ watch(
     </div>
 
     <!-- 待补充与核对 -->
-    <div v-show="activeTab === 'todo'" class="grid grid-cols-1 gap-3 xl:grid-cols-2">
+    <div v-if="result" v-show="activeTab === 'todo'" class="grid grid-cols-1 gap-3 xl:grid-cols-2">
       <div class="rounded-lg border border-border bg-card p-3">
         <h4 class="mb-1 text-[12px] font-medium">待补充资料（{{ result.pending.length }} 项）</h4>
         <p class="mb-2 text-[11px] text-muted-foreground">正文中以黄色高亮的“【待填：…】”标出；在“企业资料”中补全后重新生成即可消除。</p>
