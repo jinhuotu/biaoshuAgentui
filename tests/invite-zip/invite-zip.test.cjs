@@ -1,5 +1,5 @@
 const fs = require('node:fs'); const Module = require('node:module'); const assert = require('node:assert/strict'); const zlib=require('node:zlib');
-const root=require('node:path').resolve(__dirname, '..'); const ts=require(root+'/node_modules/typescript'); const JSZip=require(root+'/node_modules/jszip');
+const root=require('node:path').resolve(__dirname, '../..'); const ts=require(root+'/node_modules/typescript'); const JSZip=require(root+'/node_modules/jszip');
 const mod=new Module(root+'/src/lib/invite-zip.ts'); mod.filename=root+'/src/lib/invite-zip.ts'; mod.paths=Module._nodeModulePaths(root+'/src/lib');
 mod._compile(ts.transpileModule(fs.readFileSync(root+'/src/lib/invite-zip.ts','utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,esModuleInterop:true}}).outputText,mod.filename);
 const {listZip,readZipEntry,newZipBudget,inspectZip,ZIP_LIMITS}=mod.exports;

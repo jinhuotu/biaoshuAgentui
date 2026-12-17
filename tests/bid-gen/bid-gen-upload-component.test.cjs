@@ -2,7 +2,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const Module = require('node:module')
-const root = path.resolve(__dirname, '..')
+const root = path.resolve(__dirname, '../..')
 const ts = require(root + '/node_modules/typescript')
 const vue = require(root + '/node_modules/vue')
 const sfc = require(root + '/node_modules/@vue/compiler-sfc')
@@ -30,6 +30,7 @@ const component = moduleFrom(compiled, filename, {
   '@/components/ui-kit': {},
   '@/components/bid-gen/BidGenCorpusPanel.vue': {},
   '@/components/bid-gen/BidGenProfilePanel.vue': {},
+  '@/components/bid-gen/FusionFormPanel.vue': {},
   '@/components/bid-gen/BidGenResultPanel.vue': {},
   '@/components/bid-gen/BidGenTenderPanel.vue': {},
   '@/lib/bid-gen-upload': helper,
