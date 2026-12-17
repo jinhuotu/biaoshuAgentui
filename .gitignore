@@ -15,6 +15,12 @@ dist-ssr
 # 本地临时产物（后端 pytest 在前端目录跑过时会留下 .pytest-* 目录）
 tmp/
 .pytest-*/
+/.tmp/
+/pytest-cache-files-*/
+
+# AI 编码助手的本地状态（与后端仓库保持一致，不入库）
+.codex/
+.local-python/
 
 # Editor directories and files
 .vscode/*
