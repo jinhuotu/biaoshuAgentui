@@ -28,9 +28,9 @@ copy .env.example .env   # 按本机改 CORS/JWT/DB/Redis/Qdrant/ASR/OCR
 docker compose -f infra/docker-compose.yml up -d mysql redis qdrant whisper
 poetry install
 poetry run python -m alembic upgrade head  # 当前 head 0013_quote_records
-poetry run python scripts/seed_admin.py     # admin / Admin@123456
-poetry run python scripts/seed_mcp_utility.py  # 可选
-poetry run python scripts/seed_agents.py       # 可选
+poetry run python scripts/seed/seed_admin.py     # admin / Admin@123456
+poetry run python scripts/seed/seed_mcp_utility.py  # 可选
+poetry run python scripts/seed/seed_agents.py       # 可选
 poetry run weitai-dev                    # API :8100，Windows无--reload，改代码需重启
 poetry run weitai-chat-worker            # 对话Stream归档，按需另开终端
 

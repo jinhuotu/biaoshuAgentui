@@ -5,8 +5,8 @@
 依赖：新增并固定 JSZip 3.10.1，一个直接依赖。官方 minified 浏览器包 97,630 字节，gzip 28,535 字节；这是依赖文件的测量值，不是最终站点净增量。选择原因是支持懒读取、GBK 文件名解码回调与可暂停的分块解压。不加载 CRC 全包校验；仅对按需读出的文件进行增量 CRC 校验。浏览器 TextDecoder 负责 GBK，无额外编码依赖。
 
 复跑命令：
-- node tests/invite-zip.test.cjs（18 项断言）
-- node tests/invite-zip-component.test.cjs（真实 Vue setup 逻辑）
+- node tests/invite-zip/invite-zip.test.cjs（18 项断言）
+- node tests/invite-zip/invite-zip-component.test.cjs（真实 Vue setup 逻辑）
 - npm run build（当前阻断）
 - npx vue-tsc --noEmit -p tsconfig.app.json --noUnusedLocals false --noUnusedParameters false（通过，未修改配置）
 - npx vite build（通过）
