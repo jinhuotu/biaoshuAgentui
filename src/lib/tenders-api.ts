@@ -1276,14 +1276,6 @@ export async function fillTechDrawing(
   })
 }
 
-export async function generateTender(body: BidBrief): Promise<GenerateResult> {
-  return apiRequest<GenerateResult>('/api/v1/tenders/generate', {
-    method: 'POST',
-    token: token(),
-    body,
-  })
-}
-
 export async function fetchTenderRecords(params?: {
   q?: string
   limit?: number

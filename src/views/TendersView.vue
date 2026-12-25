@@ -17,7 +17,6 @@ import {
   FolderOpen,
   History,
   Loader2,
-  RotateCcw,
   Trash2,
   Maximize2,
   Minimize2,
@@ -57,13 +56,11 @@ import {
   draftTenderTech,
   fillTechBoq,
   fillTechDrawing,
-  generateTender,
   inspectTenderQa,
   publishTenderRecord,
   parseTenderInvitation,
   getTenderScoringStatus,
   prepareInvitationFormatDocx,
-  previewTenderOutline,
   regenerateTenderRecord,
   restoreTenderLayoutTemplate,
   uploadTenderLayoutTemplate,
@@ -82,7 +79,6 @@ import {
   type QaReport,
   type OutlineItem,
   type FixedTemplate,
-  type OutlinePreviewRow,
   type StructureMode,
   type CopyPolicy,
   type AttachmentMatch,
@@ -292,23 +288,6 @@ function emptyPerformanceLine(): PerformanceLine {
   }
 }
 
-const OUTLINE_KIND_OPTIONS: { value: string; label: string }[] = [
-  { value: 'letter', label: '响应/投标函' },
-  { value: 'legal_id', label: '身份证明' },
-  { value: 'auth', label: '授权委托' },
-  { value: 'quote', label: '报价表' },
-  { value: 'biz_dev', label: '商务偏离' },
-  { value: 'tech_dev', label: '技术偏离' },
-  { value: 'commitment_copy', label: '承诺函（复制原文）' },
-  { value: 'scan', label: '扫描件/证书' },
-  { value: 'performance', label: '业绩' },
-  { value: 'factory', label: '原厂承诺' },
-  { value: 'tech_plan', label: '技术标' },
-  { value: 'tech_chapter', label: '技术章节' },
-  { value: 'company', label: '企业信息表' },
-  { value: 'unknown', label: '按招标书原文' },
-]
-
 const OUTLINE_GENERATE_KINDS = new Set([
   'letter',
   'legal_id',
@@ -321,63 +300,16 @@ const OUTLINE_GENERATE_KINDS = new Set([
   'tech_plan',
   'tech_chapter',
 ])
-const OUTLINE_FORM_KINDS = new Set(['letter', 'auth', 'factory', 'commitment_copy', 'company'])
 
 function outlineSourceFor(kind: string, skipped: boolean) {
   if (skipped) return 'skip'
   return OUTLINE_GENERATE_KINDS.has(kind) ? 'generate' : 'copy'
 }
 
-function outlineSourceLabel(source: string, item?: OutlineItem) {
-  if (source === 'skip') return '已跳过'
-  if (
-    source === 'generate' &&
-    item &&
-    OUTLINE_FORM_KINDS.has(item.kind) &&
-    (item.body || '').trim().length >= 1
-  ) {
-    return '按招标书格式填空'
-  }
-  if (item && item.kind === 'quote' && (item.body || '').trim()) {
-    return '按招标书格式填空'
-  }
-  if (source === 'generate') return '模块生成'
-  return '复制招标书原文'
-}
-
-function setOutlineKind(item: OutlineItem, kind: string) {
-  item.kind = kind
-  item.source = outlineSourceFor(kind, item.skipped)
-}
-
 function setOutlineSkipped(item: OutlineItem, skipped: boolean) {
   if (item.kind === 'auth' && form.authEnabled && skipped) return
   item.skipped = skipped
   item.source = outlineSourceFor(item.kind, skipped)
-}
-
-function outlineAuthHint(item: OutlineItem) {
-  if (item.kind !== 'auth') return ''
-  if (form.authEnabled) return item.skipped ? '已启用授权委托，请取消跳过' : '需贴委托人身份证'
-  return '未启用授权委托，法人自签即可跳过'
-}
-
-/** 轨道B 每节的三态提示：重写/沿用原文 + 是否抽到原文 + 缺件红点。 */
-function outlinePolicyHint(item: OutlineItem) {
-  if (form.structureMode !== 'outline') return outlineSourceLabel(item.source, item)
-  const row = outlinePreviewRows.value.find((r) => r.id === item.id)
-  const parts: string[] = []
-  if (item.skipped) {
-    parts.push('已跳过')
-  } else if (itemPolicy(item) === 'verbatim') {
-    parts.push((item.body || '').trim() ? '照抄招标书空白稿并填空' : '未抽到原文，将只保留标题')
-  } else {
-    parts.push('按系统资料与表单重写')
-  }
-  if (outlineAuthHint(item)) parts.push(outlineAuthHint(item))
-  if (row?.missing?.length) parts.push(`缺件：${row.missing.join('、')}`)
-  if (row?.needsConfirm) parts.push('类型未识别，请人工确认')
-  return parts.join(' · ')
 }
 
 function prettyOutlineTitle(title: string) {
@@ -468,57 +400,6 @@ function outlineItemVolume(item: OutlineItem): BidVolume {
   }
   const blob = `${item.id || ''}${item.title || ''}`
   return TECH_TITLE_MARK.test(blob) ? 'technical' : 'business'
-}
-
-const outlineDragFrom = ref<number | null>(null)
-const outlineDragOver = ref<number | null>(null)
-
-function outlineFullIndex(item: OutlineItem) {
-  return form.outlineItems.indexOf(item)
-}
-
-function moveOutlineItem(from: number, to: number) {
-  const items = form.outlineItems
-  if (from === to || from < 0 || to < 0 || from >= items.length || to >= items.length) return
-  const [moved] = items.splice(from, 1)
-  items.splice(to, 0, moved)
-}
-
-function moveVisibleOutline(from: number, to: number) {
-  const vis = visibleOutlineItems.value
-  if (from < 0 || to < 0 || from >= vis.length || to >= vis.length) return
-  moveOutlineItem(outlineFullIndex(vis[from]), outlineFullIndex(vis[to]))
-}
-
-function onOutlineDragStart(index: number, ev: DragEvent) {
-  if (form.structureMode !== 'outline') {
-    ev.preventDefault()
-    return
-  }
-  outlineDragFrom.value = index
-  if (ev.dataTransfer) {
-    ev.dataTransfer.effectAllowed = 'move'
-    ev.dataTransfer.setData('text/plain', String(index))
-  }
-}
-
-function onOutlineDragOver(index: number, ev: DragEvent) {
-  if (form.structureMode !== 'outline' || outlineDragFrom.value == null) return
-  ev.preventDefault()
-  if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move'
-  outlineDragOver.value = index
-}
-
-function onOutlineDrop(index: number) {
-  if (outlineDragFrom.value == null) return
-  moveVisibleOutline(outlineDragFrom.value, index)
-  outlineDragFrom.value = null
-  outlineDragOver.value = null
-}
-
-function onOutlineDragEnd() {
-  outlineDragFrom.value = null
-  outlineDragOver.value = null
 }
 
 /** 公司字段只取当前表单或同一公司的资料；默认值保持为空。 */
@@ -716,7 +597,7 @@ watch(() => form.bidderName, (name, previous) => {
 }, { flush: 'sync' })
 
 const materialStageActive = ref(false)
-/** 进入页时的公司默认表单，重置时回到这里，不带本次邀请书 */
+/** 进入页时的公司默认表单，不带本次邀请书 */
 let formBaseline: BidBrief | null = null
 const UPLOAD_MAX_FILES = 5
 const uploadOrder = new WeakMap<File, number>()
@@ -864,8 +745,6 @@ const confirmDeleteOpen = ref(false)
 const pendingDeleteItem = ref<TenderRecordItem | null>(null)
 const confirmClearOpen = ref(false)
 const clearingRecords = ref(false)
-const confirmResetOpen = ref(false)
-const resetting = ref(false)
 const publishing = ref(false)
 const loadingFormId = ref<string | null>(null)
 const confirmGenerateOpen = ref(false)
@@ -1031,28 +910,6 @@ async function onRestoreLayoutTemplate() {
 
 /** 轨道A 固定模板下拉（Phase1）。缺失的项置灰，避免点了才报错。 */
 const fixedTemplates = ref<FixedTemplate[]>([])
-const outlinePreviewRows = ref<OutlinePreviewRow[]>([])
-const outlineWarnings = ref<string[]>([])
-const outlineBusy = ref(false)
-
-/** 轨道B：切到按本标时立即拉大纲预览；未确认不放行生成。 */
-async function loadOutlinePreview() {
-  outlineBusy.value = true
-  try {
-    const data = await previewTenderOutline(form as unknown as BidBrief)
-    outlinePreviewRows.value = data.items || []
-    outlineWarnings.value = data.warnings || []
-    for (const row of outlinePreviewRows.value) {
-      const hit = form.outlineItems.find((x) => x.id === row.id)
-      if (hit && !hit.copyPolicy) hit.copyPolicy = row.copyPolicy
-    }
-  } catch (e) {
-    error.value = e instanceof ApiError || e instanceof Error ? e.message : '大纲预览失败'
-    outlinePreviewRows.value = []
-  } finally {
-    outlineBusy.value = false
-  }
-}
 
 async function confirmFormatTemplate() {
   if (formatPreviewOnly.value) {
@@ -1164,33 +1021,6 @@ function setStructureMode(mode: StructureMode) {
   form.structureMode = mode
   form.layoutMode = mode === 'outline' ? 'outline' : 'chapter5'
   clearFormatPreview()
-  if (mode !== 'outline') {
-    outlinePreviewRows.value = []
-    outlineWarnings.value = []
-  }
-}
-
-/** 单节三态：rewrite=重写，verbatim=沿用原文，skipped=跳过。
- *  1:1 忠实渲染（outlineRender=verbatim）下默认沿用原文：
- *  只有用户显式点「重写」才改写，否则投标函会被凭空改写。 */
-function itemPolicy(item: OutlineItem): CopyPolicy {
-  if (item.copyPolicy === 'rewrite') return 'rewrite'
-  if (item.copyPolicy === 'verbatim') return 'verbatim'
-  return isVerbatimRender() ? 'verbatim' : 'rewrite'
-}
-
-/** 组卷模板是否走 1:1 忠实渲染（与后端 outlineRender 默认一致）。 */
-function isVerbatimRender(): boolean {
-  return (form.outlineRender || 'verbatim') !== 'curated'
-}
-
-function setItemPolicy(item: OutlineItem, policy: string) {
-  if (policy === 'skip') {
-    item.skipped = true
-    return
-  }
-  item.skipped = false
-  item.copyPolicy = policy === 'verbatim' ? 'verbatim' : 'rewrite'
 }
 
 const outlineSummary = computed(() => {
@@ -2095,11 +1925,6 @@ async function openRecordFromQuery() {
           : 'technical'
     setPreviewFullscreen(false)
     advanceStep(2)
-    if (route.query.record) {
-      const nextQuery = { ...route.query }
-      delete nextQuery.record
-      await router.replace({ path: '/tenders', query: nextQuery })
-    }
   } catch (e) {
     error.value = e instanceof ApiError || e instanceof Error ? e.message : '打开记录失败'
   } finally {
@@ -2270,6 +2095,7 @@ async function loadRecordForm(item: TenderRecordItem) {
       return
     }
     applyBriefToForm(detail.brief)
+    result.value = detail
     generationMode.value = detail.brief.generateBoth ? 'split' : detail.brief.generateVolume === 'full' ? 'full' : 'single'
     activeVolume.value = detail.brief.generateVolume === 'technical' ? 'technical' : 'business'
     draftPreference.business = form.autoDraftBizResp
@@ -3257,46 +3083,6 @@ async function onSlotFileChange(ev: Event) {
   }
 }
 
-function onDrawingsDrop(ev: DragEvent) {
-  ev.preventDefault()
-  dragOverDrawings.value = false
-  const files = Array.from(ev.dataTransfer?.files || [])
-  if (!files.length) return
-  const invitationId = String(form.invitationId || '').trim()
-  if (!invitationId) {
-    error.value = '请先识别邀请书，再上传本项目图纸'
-    return
-  }
-  void (async () => {
-    pendingSlotKey.value = TECH_DRAWING_KEY
-    pendingSlotReplace.value = !techDrawingSlot.value.fileCount
-    error.value = ''
-    uploadingKey.value = TECH_DRAWING_KEY
-    try {
-      let last: SlotStatus | null = null
-      for (let i = 0; i < files.length; i++) {
-        const data = await uploadTenderSlot(TECH_DRAWING_KEY, files[i], {
-          replace: !techDrawingSlot.value.fileCount && i === 0,
-          invitationId,
-        })
-        last = {
-          key: TECH_DRAWING_KEY,
-          title: data.title || techDrawingSlot.value.title,
-          hint: data.hint || techDrawingSlot.value.hint,
-          fileCount: data.fileCount,
-          files: data.files || [],
-        }
-      }
-      if (last) mergeSlotStatus(last)
-    } catch (e) {
-      error.value = e instanceof ApiError || e instanceof Error ? e.message : '上传失败'
-    } finally {
-      uploadingKey.value = null
-      pendingSlotKey.value = null
-    }
-  })()
-}
-
 async function onClearSlot(slot: SlotStatus) {
   if (!slot.key || !slot.fileCount) return
   error.value = ''
@@ -3411,6 +3197,12 @@ async function acceptMaterialCheck() {
 
 async function doGenerate() {
   error.value = ''
+  const recordId = result.value?.id
+  if (!recordId) {
+    pendingBoth.value = false
+    error.value = '请先载入历史记录。新建任务请前往「AI标书生成」。'
+    return
+  }
   if (tableImportPending.value) { error.value = '请先预览并确认本次填报数据，或清除导入后再生成'; return }
   if (workflowLocked.value) {
     error.value = '当前任务已进入审批或已定稿，仅可预览'
@@ -3446,11 +3238,7 @@ async function doGenerate() {
       layoutMode: generationLayoutMode(),
       contentTemplateId: form.contentTemplateId,
     }
-    if (result.value?.id) {
-      result.value = await regenerateTenderRecord(result.value.id, payload)
-    } else {
-      result.value = await generateTender(payload)
-    }
+    result.value = await regenerateTenderRecord(recordId, payload)
     boundCompanyId.value = payload.bidderCompanyId || ''
     if (result.value.attachmentMatch) {
       attachmentMatch.value = result.value.attachmentMatch
@@ -3625,89 +3413,6 @@ async function leavePreviewToTasks() {
   await router.push('/work-tasks')
 }
 
-const reachedDownload = computed(() => maxStepReached.value >= 4)
-
-const wizardDirty = computed(
-  () =>
-    currentStepIndex.value > 0 ||
-    hasParsed.value ||
-    !!inviteFile.value ||
-    !!quoteFile.value ||
-    quoteRecordIds.value.length > 0 ||
-    !!result.value,
-)
-
-const canResetWizard = computed(
-  () =>
-    !reachedDownload.value &&
-    wizardDirty.value &&
-    !resetting.value &&
-    !parsing.value &&
-    !generating.value &&
-    !publishing.value,
-)
-
-function askResetWizard() {
-  if (!canResetWizard.value) return
-  confirmResetOpen.value = true
-}
-
-function onConfirmResetOpen(open: boolean) {
-  if (!open && !resetting.value) confirmResetOpen.value = false
-}
-
-function applyWizardReset() {
-  if (formBaseline) applyBriefToForm(formBaseline)
-  else applyBriefToForm(emptyBrief())
-  inviteFiles.value = []
-  quoteFiles.value = []
-  quoteRecordIds.value = []
-  quoteRecordItems.value = []
-  parseNotes.value = []
-  parseOcr.value = null
-  attachmentMatch.value = null
-  result.value = null
-  knownFiles.value = { docx: false, tech: false }
-  qaReport.value = null
-  qaError.value = ''
-  hasParsed.value = false
-  generationMode.value = null
-  followAdvice.value = false
-  delete draftPreference.business
-  delete draftPreference.technical
-  volumeHint.value = ''
-  success.value = ''
-  techDrawingSlot.value = blankTechDrawings()
-  drawingFill.value = ''
-  clearFormatPreview()
-  setPreviewFullscreen(false)
-  showRecords.value = false
-  currentStepIndex.value = 0
-  maxStepReached.value = 0
-  if (fileInput.value) fileInput.value.value = ''
-  if (quoteInput.value) quoteInput.value.value = ''
-  void refreshLibrary()
-}
-
-async function confirmResetWizard() {
-  if (reachedDownload.value) {
-    confirmResetOpen.value = false
-    return
-  }
-  resetting.value = true
-  error.value = ''
-  const draftId = result.value?.status === 'draft' ? result.value.id || '' : ''
-  try {
-    if (draftId) await deleteTenderRecord(draftId)
-    applyWizardReset()
-    confirmResetOpen.value = false
-  } catch (e) {
-    error.value = e instanceof ApiError || e instanceof Error ? e.message : '重置失败'
-  } finally {
-    resetting.value = false
-  }
-}
-
 async function onQaStepNext() {
   const id = result.value?.id
   const status = result.value?.status || ''
@@ -3828,16 +3533,6 @@ async function onDownload(kind: 'docx' | 'tech' | 'pdf') {
       </div>
     </template>
     <template #actions>
-      <button
-        type="button"
-        class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border px-3 text-[12px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
-        :disabled="!canResetWizard"
-        :title="reachedDownload ? '已到下载定稿，记录已保留' : '回到上传邀请书，本次未定稿不会写入生成记录'"
-        @click.stop="askResetWizard"
-      >
-        <RotateCcw class="size-3.5" :class="{ 'animate-spin': resetting }" />
-        重置
-      </button>
       <button
         type="button"
         class="inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-[12px] transition-colors"
@@ -6352,16 +6047,6 @@ async function onDownload(kind: 'docx' | 'tech' | 'pdf') {
     :loading="!!deletingId"
     @update:open="onConfirmDeleteOpen"
     @confirm="confirmDeleteRecord"
-  />
-  <AppAlertDialog
-    :open="confirmResetOpen"
-    title="重置当前标书"
-    description="尚未走到下载定稿，重置后回到上传邀请书，本次进度不会写入生成记录。"
-    confirm-label="确认重置"
-    destructive
-    :loading="resetting"
-    @update:open="onConfirmResetOpen"
-    @confirm="confirmResetWizard"
   />
   <AppAlertDialog
     :open="confirmClearOpen"

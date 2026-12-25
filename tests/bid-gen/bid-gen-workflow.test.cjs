@@ -129,34 +129,143 @@ test('technical responses are sent for review and edits revoke confirmation', as
   await assert.rejects(panel.generate(), /请先核对/)
 })
 
-test('fusion previews and downloads the selected immutable record file', async () => {
-  const reads = []
-  const downloads = []
-  const props = { task: { ...task, mode: 'fusion', result: {
-    generatedAt: '2026-12-10T12:00:00', files: [
-      { key: 'full', name: '原表-version1.docx' }, { key: 'form2', name: '报价-version1.docx' },
+const previewTick = () => new Promise(resolve => setImmediate(resolve))
+const version = { generatedAt: '2026-12-10T12:00:00+08:00', contentDigest: 'abc' }
+
+function previewPanel(pdf, mode = 'fusion') {
+  const props = vue.reactive({ task: { ...task, mode, result: {
+    ...version, files: [
+      { key: 'full', name: '原表.docx' }, { key: 'form2', name: '报价.docx' },
     ],
-  } }, recordId: 'record-one' }
+  } }, recordId: 'record-one' })
+  const reads = [], downloads = [], rendered = []
+  let unmount
+  const panel = setupView('components/bid-gen/BidGenResultPanel.vue', {
+    vue: { ...vue, onBeforeUnmount: fn => { unmount = fn } },
+    './BidGenOutlineTree.vue': {}, './FusionPdfViewer.vue': {}, 'docx-preview': { renderAsync: async blob => rendered.push(blob) },
+    '@/lib/bid-gen-api': {
+      openFusionPdf: (source, signal) => pdf(source.recordId, source.file, source.version, signal),
+      fetchBidFileBlob: async (...args) => { reads.push(args); return 'word' },
+      downloadBidFile: async (...args) => { downloads.push(args) },
+    },
+  }, props)
+  panel.previewHost.value = { replaceChildren() {} }
+  return { panel, props, reads, downloads, rendered, unmount: () => unmount() }
+}
+
+test('fusion previews and downloads the selected immutable record file, including 503 fallback and retry', async () => {
+  const calls = []
   const previousDocument = global.document
   global.document = { createElement: () => ({ childNodes: [] }) }
   try {
-    const api = setupView('components/bid-gen/BidGenResultPanel.vue', {
-      './BidGenOutlineTree.vue': {}, 'docx-preview': { renderAsync: async () => {} },
-      '@/lib/bid-gen-api': {
-        fetchBidFileBlob: async (...args) => { reads.push(args); return new Blob() },
-        downloadBidFile: async (...args) => { downloads.push(args) },
-      },
-    }, props)
-    api.previewHost.value = { replaceChildren() {} }
-    api.previewFile.value = '报价-version1.docx'
-    await api.renderPreview()
-    await api.download(api.previewFile.value)
-    assert.deepEqual(reads.at(-1), ['new-task', '报价-version1.docx', 'record-one'])
+    let available = true
+    const { panel, reads, downloads, rendered, unmount } = previewPanel(async (id, file, version) => {
+      calls.push([id, file, version])
+      return available ? { index: { pageCount: 2 } } : null
+    })
+    await previewTick()
+    assert.equal(panel.activeTab.value, 'preview')
+    assert.equal(panel.viewer.value.index.pageCount, 2)
+    assert.deepEqual(reads, [])
+    available = false
+    panel.previewFile.value = '报价.docx'
+    await previewTick()
+    assert.deepEqual(calls, [['record-one', '原表.docx', version], ['record-one', '报价.docx', version]])
+    assert.match(panel.previewNotice.value, /排版/)
+    assert.equal(panel.viewer.value, null)
+    assert.deepEqual(rendered, ['word'])
+    await panel.download(panel.previewFile.value)
+    assert.deepEqual(reads.at(-1), ['new-task', '报价.docx', 'record-one', undefined, version])
     assert.deepEqual(downloads.at(-1), reads.at(-1))
-    assert.equal(api.activeTab.value, 'preview')
-    await vue.nextTick()
+    available = true
+    await panel.renderPreview()
+    assert.equal(panel.viewer.value.index.pageCount, 2)
+    assert.equal(panel.previewNotice.value, '')
+    await panel.renderPreview(true)
+    assert.deepEqual(rendered, ['word', 'word'])
+    assert.equal(calls.length, 3)
+    unmount()
   } finally {
     global.document = previousDocument
+  }
+})
+
+test('record changes cancel pending PDF requests, version errors do not read Word', async () => {
+  let finish
+  const signals = []
+  const { panel, props, reads, unmount } = previewPanel(async (record, file, v, signal) => {
+    signals.push(signal)
+    if (record === 'record-two') return new Promise(resolve => { finish = resolve })
+    if (v.contentDigest === 'expired') throw new Error('版本已更新')
+    return { source: { record } }
+  })
+  await previewTick()
+  props.recordId = 'record-two'
+  await previewTick()
+  assert.equal(signals[0].aborted, true)
+  props.recordId = 'record-three'
+  await previewTick()
+  assert.equal(signals[1].aborted, true)
+  finish(null)
+  await previewTick()
+  assert.equal(panel.viewer.value.source.record, 'record-three')
+  props.task.result.contentDigest = 'expired'
+  await previewTick()
+  assert.match(panel.previewError.value, /版本已更新/)
+  assert.equal(panel.viewer.value, null)
+  assert.deepEqual(reads, [])
+  props.task.result.contentDigest = 'new'
+  await previewTick()
+  unmount()
+  assert.ok(signals.every(signal => signal.aborted))
+})
+
+test('ordinary results keep Word preview without native PDF', async () => {
+  const previousDocument = global.document
+  global.document = { createElement: () => ({ childNodes: [] }) }
+  try {
+    const { panel, reads, rendered } = previewPanel(() => assert.fail('普通版不发 PDF 请求'), 'normal')
+    assert.equal(panel.activeTab.value, 'risk')
+    panel.activeTab.value = 'preview'
+    await previewTick()
+    assert.equal(reads.length, 1)
+    assert.deepEqual(rendered, ['word'])
+  } finally {
+    global.document = previousDocument
+  }
+})
+
+test('record PDF, Word and download share encoded version and auth, only 503 permits automatic fallback', async () => {
+  const filename = root + '/src/lib/bid-gen-api.ts'
+  const calls = []
+  const api = loadModule(fs.readFileSync(filename, 'utf8'), filename, {
+    './auth': { getAccessToken: () => 'abc' },
+    './api': { getApiBaseUrl: () => '', apiDownload: (path, options) => { calls.push(path); assert.equal(options.token, 'abc') } },
+  })
+  const original = global.fetch
+  let status = 200
+  try {
+    global.fetch = async (path, options) => {
+      calls.push(path)
+      assert.equal(options.headers.Authorization, 'Bearer abc')
+      assert.equal(options.headers['X-Access-Token'], 'abc')
+      return new Response('%PDF-1.4', { status, headers: { 'Content-Type': 'application/pdf' } })
+    }
+    const name = '报价 #1.docx'
+    const base = '/api/v1/bid-gen/records/r1/files/' + encodeURIComponent(name)
+    const query = '?generatedAt=2026-12-10T12%3A00%3A00%2B08%3A00&contentDigest=abc'
+    const read = () => api.fetchFusionRecordPdf('r1', name, version)
+    assert.equal(await (await read()).text(), '%PDF-1.4')
+    await api.fetchBidFileBlob('t1', name, 'r1', undefined, version)
+    await api.downloadBidFile('t1', name, 'r1', undefined, version)
+    assert.deepEqual(calls, [base + '/preview.pdf' + query, base + query, base + query])
+    await api.fetchFusionRecordPdf('r1', name, { generatedAt: 'old' })
+    assert.equal(calls.at(-1), base + '/preview.pdf?generatedAt=old&contentDigest=')
+    for (status of [401, 403, 404, 409, 422, 500]) await assert.rejects(read)
+    status = 503
+    assert.equal(await read(), null)
+  } finally {
+    global.fetch = original
   }
 })
 
@@ -290,7 +399,7 @@ test('fusion review saves first, previews incomplete forms and keeps approvals s
   const calls = []
   const api = setupView('views/BidGenView.vue', {
     '@/lib/bid-gen-api': {}, '@/lib/tenders-api': {},
-  }, { fusion: true })
+  })
   api.task.value = { ...structuredClone(task), mode: 'fusion', result: null, recordId: null }
   api.stepIndex.value = 2
   api.profilePanel.value = { save: async () => { calls.push('save'); return true } }

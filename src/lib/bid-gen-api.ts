@@ -302,6 +302,7 @@ export type FusionManifest = {
   conditions?: { key: string; source: string; title: string; block: number }[]
   forms?: FusionGrid[]
   drafts?: Record<string, string>
+  corpusSuggestions?: Record<string, { source: string; section: string; text: string }>
   blind?: boolean
   status: 'ready' | 'warning' | 'blocked'; bidderName: string; packageNo: string; token: string; issues: string[]; warnings: string[]
   choices: { group: string; paths: string[]; selected: string; fixed: boolean; citedBy: string[] }[]
@@ -330,6 +331,8 @@ export type BidTask = {
 
 export type BidTaskSummary = {
   id: string
+  workflowLocked?: boolean
+  workflowStatus?: string | null
   archiveName: string
   projectName: string
   tenderNo: string
@@ -421,10 +424,10 @@ export function importCorpusFile(file: File) {
 
 export const deleteCorpusSource = (id: string) => request<CorpusSummary>(`/corpus/${id}`, 'DELETE')
 
-export function uploadTenderArchive(file: File, fusion = false) {
+export function uploadTenderArchive(file: File) {
   const form = new FormData()
   form.append('file', file)
-  return request<BidTask>(fusion ? '/tasks?fusion=true' : '/tasks', 'POST', form)
+  return request<BidTask>('/tasks?fusion=true', 'POST', form)
 }
 
 export const generateFusionDraft = (id: string, input: FusionInput) =>
@@ -454,23 +457,106 @@ function bidFileSource(taskId: string, recordId?: string, draft?: string) {
   return recordId ? `records/${recordId}` : `tasks/${taskId}`
 }
 
-export function downloadBidFile(taskId: string, fileName: string, recordId?: string, draft?: string) {
+type RecordVersion = Pick<GenerateResult, 'generatedAt' | 'contentDigest'>
+
+function versionQuery(version?: RecordVersion) {
+  if (!version) return ''
+  return '?' + new URLSearchParams({ generatedAt: version.generatedAt, contentDigest: version.contentDigest ?? '' })
+}
+
+function requestBidFile(path: string, signal?: AbortSignal) {
+  const token = getAccessToken()
+  return fetch(getApiBaseUrl() + path, {
+    signal,
+    headers: token ? { Authorization: `Bearer ${token}`, 'X-Access-Token': token } : {},
+  })
+}
+
+function fileError(status: number) {
+  if (status === 409) return new Error('标书版本已更新，请重新打开任务后核对。')
+  if (status === 422) return new Error('文件校验失败，请重新核对正式版本。')
+  if (status === 401 || status === 403) return new Error('无法访问标书，请检查登录状态和文件权限。')
+  return new Error('文件读取失败，请重新生成后再试')
+}
+
+export function downloadBidFile(taskId: string, fileName: string, recordId?: string, draft?: string, version?: RecordVersion) {
   const source = bidFileSource(taskId, recordId, draft)
-  return apiDownload(`${BASE}/${source}/files/${encodeURIComponent(fileName)}`, {
+  return apiDownload(`${BASE}/${source}/files/${encodeURIComponent(fileName)}${versionQuery(version)}`, {
     token: getAccessToken(),
     fallbackName: fileName,
   })
 }
 
+async function pdfBlob(response: Response): Promise<Blob> {
+  if (!response.ok) throw fileError(response.status)
+  if (response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() !== 'application/pdf') {
+    throw new Error('PDF 预览不可用')
+  }
+  const blob = await response.blob()
+  if (await blob.slice(0, 5).text() !== '%PDF-') throw new Error('PDF 预览文件无效')
+  return blob
+}
+
+export type FusionPdfSource =
+  | { taskId: string; file: string; draft: string }
+  | { recordId: string; file: string; version: RecordVersion }
+
+export type FusionPdfDocument = {
+  source: FusionPdfSource
+  index: {
+    pageCount: number
+    outline: { title: string; level: number; page: number }[]
+    issues: { target: string; message: string; severity: string; page: number | null }[]
+    issuesAvailable: boolean
+  }
+}
+
+function previewPath(source: FusionPdfSource, suffix: string, size?: 'thumb' | 'page') {
+  const base = 'recordId' in source ? `records/${source.recordId}` : bidFileSource(source.taskId, undefined, source.draft)
+  let query = 'version' in source ? versionQuery(source.version) : ''
+  if (size) query += (query ? '&' : '?') + 'size=' + size
+  return `${BASE}/${base}/files/${encodeURIComponent(source.file)}/preview${suffix}${query}`
+}
+
+export async function openFusionPdf(source: FusionPdfSource, signal: AbortSignal): Promise<FusionPdfDocument | null> {
+  const response = await requestBidFile(previewPath(source, '/index'), signal)
+  if (response.status === 503) return null
+  if (!response.ok) throw fileError(response.status)
+  const { code, msg, data } = await response.json()
+  if (code !== 0 || !Number.isInteger(data?.pageCount) || data.pageCount < 1) {
+    throw new Error(msg || 'PDF 索引不可用')
+  }
+  return { source, index: data }
+}
+
+export async function fetchFusionPage(source: FusionPdfSource, page: number, size: 'thumb' | 'page' | 'full', signal: AbortSignal) {
+  const path = size === 'full' ? previewPath(source, '.pdf') : previewPath(source, `/pages/${page}`, size)
+  const response = await requestBidFile(path, signal)
+  if (response.status === 503) return null
+  if (size !== 'thumb') return pdfBlob(response)
+  if (!response.ok) throw fileError(response.status)
+  const blob = await response.blob()
+  if (blob.type !== 'image/png' || !blob.size) throw new Error('缩略图不可用')
+  return blob
+}
+
+export async function fetchFusionDraftPdf(taskId: string, fileName: string, version: string) {
+  const source = bidFileSource(taskId, undefined, version)
+  return pdfBlob(await requestBidFile(`${BASE}/${source}/files/${encodeURIComponent(fileName)}/preview.pdf`))
+}
+
+export async function fetchFusionRecordPdf(recordId: string, fileName: string, version: RecordVersion) {
+  const path = `${BASE}/records/${recordId}/files/${encodeURIComponent(fileName)}/preview.pdf${versionQuery(version)}`
+  const response = await requestBidFile(path)
+  if (response.status === 503) return null
+  return pdfBlob(response)
+}
+
 /** 预览用：拿到 Word 文件的二进制，交给 docx-preview 渲染 */
-export async function fetchBidFileBlob(taskId: string, fileName: string, recordId?: string, draft?: string): Promise<Blob> {
-  const token = getAccessToken()
+export async function fetchBidFileBlob(taskId: string, fileName: string, recordId?: string, draft?: string, version?: RecordVersion): Promise<Blob> {
   const source = bidFileSource(taskId, recordId, draft)
-  const response = await fetch(
-    `${getApiBaseUrl()}${BASE}/${source}/files/${encodeURIComponent(fileName)}`,
-    { headers: token ? { Authorization: `Bearer ${token}`, 'X-Access-Token': token } : {} },
-  )
-  if (!response.ok) throw new Error('文件读取失败，请重新生成后再试')
+  const response = await requestBidFile(`${BASE}/${source}/files/${encodeURIComponent(fileName)}${versionQuery(version)}`)
+  if (!response.ok) throw fileError(response.status)
   return response.blob()
 }
 

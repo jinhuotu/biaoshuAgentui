@@ -20,26 +20,39 @@ import {
   type BidTaskSummary,
   type CertificateCheck,
 } from '@/lib/bid-gen-api'
-import { submitTenderRecord } from '@/lib/tenders-api'
-import { TASK_STATUS_LABEL, type TaskStatus } from '@/lib/tender-tasks'
+import { fetchTenderRecords, submitTenderRecord } from '@/lib/tenders-api'
+import { taskEditLocation, TASK_STATUS_LABEL, type TaskStatus } from '@/lib/tender-tasks'
 
-const props = defineProps<{ fusion?: boolean }>()
+const task = ref<BidTask | null>(null)
+const fusion = computed(() => !task.value || task.value.mode === 'fusion')
 const tenderPanel = ref<InstanceType<typeof BidGenTenderPanel> | null>(null)
 const fusionForm = ref<InstanceType<typeof FusionFormPanel> | null>(null)
 
-const STEPS = [
+const steps = computed(() => [
   { title: '上传招标文件', hint: '压缩包 / 嵌套压缩包' },
   { title: '解析确认', hint: '分标 · 评分 · 格式' },
-  props.fusion ? { title: '资料匹配与补充', hint: '投标人 · 证件检查' } : { title: '企业资料与证件', hint: '资料补全 · 效期校验' },
-  props.fusion ? { title: '预览与正式生成', hint: '内部草稿 · 填报核对' } : { title: '生成与自查', hint: 'Word · 评分自查' },
-] as const
+  fusion.value ? { title: '资料匹配与补充', hint: '投标人 · 证件检查' } : { title: '企业资料与证件', hint: '资料补全 · 效期校验' },
+  fusion.value ? { title: '预览与正式生成', hint: '内部草稿 · 填报核对' } : { title: '生成与自查', hint: 'Word · 评分自查' },
+])
 
 const route = useRoute()
 const router = useRouter()
 
 const stepIndex = ref(0)
-const task = ref<BidTask | null>(null)
-const tasks = ref<BidTaskSummary[]>([])
+type HistoryItem = {
+  id: string
+  kind: 'fusion' | 'legacy' | 'classic'
+  name: string
+  time: number
+  detail: string
+  workflowStatus?: string | null
+  workflowLocked?: boolean
+}
+const tasks = ref<HistoryItem[]>([])
+const listError = ref('')
+const listLoading = ref(false)
+let listRequest = 0
+let openRequest = 0
 const busy = ref<'' | 'upload' | 'open' | 'draft' | 'check' | 'generate' | 'confirm' | 'submit'>('')
 const errorMessage = ref('')
 const dragging = ref(false)
@@ -53,8 +66,8 @@ const folderInput = ref<HTMLInputElement | null>(null)
 const uploadMessage = ref('')
 
 const editing = ref(false)
-const reviewing = computed(() => props.fusion && stepIndex.value === 3 && (!task.value?.result || editing.value))
-const maxStep = computed(() => (!task.value ? 0 : task.value.result || (props.fusion && stepIndex.value >= 2) ? 3 : 2))
+const reviewing = computed(() => fusion.value && stepIndex.value === 3 && (!task.value?.result || editing.value))
+const maxStep = computed(() => (!task.value ? 0 : task.value.result || (fusion.value && stepIndex.value >= 2) ? 3 : 2))
 const pending = computed(() => !!busy.value || !!profilePanel.value?.pending || !!fusionForm.value?.uploading)
 const certificateIssues = computed(() =>
   certificateCheck.value ? certificateCheck.value.summary.expired + certificateCheck.value.missing.length : 0,
@@ -66,16 +79,66 @@ function describeError(error: unknown) {
 
 function applyTask(next: BidTask, step: number) {
   editing.value = false
+  if (next.id !== task.value?.id) certificateCheck.value = null
   task.value = next
   lotCodes.value = [...next.selection.lotCodes]
   packageNo.value = next.selection.packageNo
   signDate.value = next.selection.signDate
   stepIndex.value = step
-  void router.replace({ path: route.path, query: { id: next.id } })
+  if (route.query.id !== next.id) void router.replace({ path: route.path, query: { id: next.id } })
+}
+
+function bidHistory(item: BidTaskSummary, kind: 'fusion' | 'legacy'): HistoryItem {
+  const label = kind === 'fusion' ? '原表' : '历史算法'
+  const status = item.status === 'generated' ? '已生成' : '已解析，待生成'
+  return {
+    id: item.id, kind, name: item.projectName || item.archiveName, time: Date.parse(item.updatedAt),
+    detail: [item.tenderNo, label, status, item.estimatedPages && `约 ${item.estimatedPages} 页`].filter(Boolean).join(' · '),
+    workflowLocked: item.workflowLocked, workflowStatus: item.workflowStatus,
+  }
+}
+
+async function classicHistory(request: number) {
+  const records = new Map<string, HistoryItem>()
+  let offset = 0
+  while (request === listRequest) {
+    const { items, total } = await fetchTenderRecords({ scope: 'mine', limit: 200, offset })
+    for (const item of items) {
+      if (item.source === 'bidgen') continue
+      records.set(item.id, {
+        id: item.id, kind: 'classic', name: item.projectName || item.downloadName || '未命名项目',
+        time: item.createdAt, detail: '历史模型', workflowStatus: item.status, workflowLocked: item.workflowLocked,
+      })
+    }
+    offset += items.length
+    if (!items.length || offset >= total) break
+  }
+  return [...records.values()]
 }
 
 async function refreshTasks() {
-  tasks.value = await listBidTasks(props.fusion)
+  const request = ++listRequest
+  listLoading.value = true
+  const results = await Promise.allSettled([listBidTasks(true), listBidTasks(false), classicHistory(request)])
+  if (request !== listRequest) return
+  listLoading.value = false
+  const bids = new Map<string, HistoryItem>()
+  const [current, legacy, classic] = results
+  if (current.status === 'fulfilled') {
+    for (const item of current.value) bids.set(item.id, bidHistory(item, 'fusion'))
+  }
+  if (legacy.status === 'fulfilled') {
+    for (const item of legacy.value) if (!bids.has(item.id)) bids.set(item.id, bidHistory(item, 'legacy'))
+  }
+  const rows = classic.status === 'fulfilled' ? classic.value : []
+  tasks.value = [...bids.values(), ...rows].sort((a, b) => b.time - a.time)
+  listError.value = results.flatMap((result, i) => result.status === 'rejected'
+    ? [`${['原表', '历史算法', '历史模型'][i]}记录加载失败：${describeError(result.reason)}`] : []).join('。')
+}
+
+function openHistory(item: HistoryItem) {
+  if (item.kind === 'classic') return router.push(taskEditLocation({ recordId: item.id }))
+  return openTask(item.id)
 }
 
 async function upload(prepare: () => Promise<File>) {
@@ -86,7 +149,7 @@ async function upload(prepare: () => Promise<File>) {
   try {
     const file = await prepare()
     uploadMessage.value = '正在上传并解析…'
-    applyTask(await uploadTenderArchive(file, props.fusion), 1)
+    applyTask(await uploadTenderArchive(file), 1)
     await refreshTasks()
   } catch (error) {
     errorMessage.value = describeError(error)
@@ -110,25 +173,24 @@ function onDrop(event: DragEvent) {
 }
 
 async function openTask(id: string) {
-  if (busy.value) return
+  if (busy.value && busy.value !== 'open') return
+  const request = ++openRequest
   busy.value = 'open'
   errorMessage.value = ''
   try {
     const next = await fetchBidTask(id)
-    if (Boolean(props.fusion) !== (next.mode === 'fusion')) {
-      await router.replace({ path: next.mode === 'fusion' ? '/tenders-fusion' : '/tenders', query: { id } })
-      return
-    }
+    if (request !== openRequest) return
     applyTask(next, next.result ? 3 : 1)
   } catch (error) {
-    errorMessage.value = describeError(error)
+    if (request === openRequest) errorMessage.value = describeError(error)
   } finally {
-    busy.value = ''
+    if (request === openRequest) busy.value = ''
   }
 }
 
-async function removeTask(id: string) {
-  if (busy.value) return
+async function removeTask(item: HistoryItem) {
+  if (busy.value || item.kind === 'classic' || item.workflowLocked) return
+  const id = item.id
   if (!window.confirm('确定删除这条生成记录及其文件吗？删除后不可恢复。')) return
   try {
     await deleteBidTask(id)
@@ -140,11 +202,13 @@ async function removeTask(id: string) {
 }
 
 function startOver() {
-  if (busy.value) return
+  if (busy.value && busy.value !== 'open') return
+  openRequest++
+  busy.value = ''
   task.value = null
   stepIndex.value = 0
   errorMessage.value = ''
-  void router.replace({ path: route.path })
+  if (route.query.id) void router.replace({ path: route.path })
 }
 
 async function navigateFusion(target: string) {
@@ -204,7 +268,7 @@ async function checkFusion(action: 'enter' | 'check' | 'draft' = 'check') {
 
 async function generate() {
   if (!task.value || busy.value || task.value.workflowLocked) return
-  if (props.fusion && (!reviewing.value || pending.value || !fusionForm.value?.verified)) return
+  if (fusion.value && (!reviewing.value || pending.value || !fusionForm.value?.verified)) return
   errorMessage.value = ''
   if (task.value.tender.lots.length && !lotCodes.value.length) {
     errorMessage.value = '请先在“解析确认”中至少选择一个所投分标'
@@ -215,10 +279,10 @@ async function generate() {
   try {
     // 生成前自动保存企业资料，避免未保存的修改没进标书
     if (profilePanel.value && !(await profilePanel.value.save(true))) {
-      if (props.fusion) errorMessage.value = '企业资料尚未保存，请检查资料面板中的提示后重试'
+      if (fusion.value) errorMessage.value = '企业资料尚未保存，请检查资料面板中的提示后重试'
       return
     }
-    const next = props.fusion ? await fusionForm.value!.generate() : await generateBid(task.value.id, {
+    const next = fusion.value ? await fusionForm.value!.generate() : await generateBid(task.value.id, {
       lotCodes: lotCodes.value,
       packageNo: packageNo.value,
       signDate: signDate.value,
@@ -254,6 +318,7 @@ async function submitApproval() {
   try {
     const record = await submitTenderRecord(task.value.recordId)
     task.value = { ...task.value, workflowStatus: record.status, workflowLocked: record.workflowLocked }
+    void refreshTasks()
   } catch (error) {
     errorMessage.value = describeError(error)
   } finally {
@@ -262,37 +327,33 @@ async function submitApproval() {
 }
 
 watch(() => route.query.id, (id) => {
-  if (typeof id === 'string' && id !== task.value?.id && !busy.value) void openTask(id)
+  if (route.path !== '/tenders') return
+  if (typeof id === 'string' && id) {
+    if (id !== task.value?.id) void openTask(id)
+  } else if (task.value || busy.value === 'open') startOver()
 })
 
 function goStep(index: number) {
-  if (props.fusion && index === 3 && stepIndex.value === 2 && !task.value?.workflowLocked) {
+  if (fusion.value && index === 3 && stepIndex.value === 2 && !task.value?.workflowLocked) {
     void checkFusion('enter')
     return
   }
   if (index <= maxStep.value || index <= stepIndex.value) stepIndex.value = index
 }
 
-onMounted(async () => {
-  try {
-    await refreshTasks()
-    if (typeof route.query.id === 'string') await openTask(route.query.id)
-  } catch (error) {
-    errorMessage.value = describeError(error)
-  }
+onMounted(() => {
+  void refreshTasks()
+  if (typeof route.query.id === 'string') void openTask(route.query.id)
 })
 </script>
 
 <template>
   <div>
     <PageHeader
-      :title="fusion ? '标书生成（融合版）' : 'AI标书生成'"
-      :description="fusion ? '上传一个标包的招标材料，确认本项目原表、填报值和证件后生成 Word。' : '上传招标文件、文件夹或压缩包（支持压缩包套压缩包），由本地规则算法解析并生成带多级目录的 Word 投标文件，全程不调用大模型接口；生成后自动对照评分标准自查，并校验证件有效期。'"
+      title="AI标书生成"
+      :description="fusion ? '上传一个标包的招标材料，确认本项目原表、填报值和证件后生成 Word。' : '当前为历史任务，保留原生成方式。新建任务将按本包原表填报。'"
     >
       <template #actions>
-        <RouterLink to="/tenders-classic" class="rounded-md border border-border px-3 py-1.5 text-[12px] text-muted-foreground hover:border-primary hover:text-primary">
-          旧版（模型生成）
-        </RouterLink>
         <button
           v-if="task"
           type="button"
@@ -306,7 +367,7 @@ onMounted(async () => {
 
     <!-- 步骤条 -->
     <ol class="mb-4 grid grid-cols-2 gap-2 lg:grid-cols-4">
-      <li v-for="(step, index) in STEPS" :key="step.title">
+      <li v-for="(step, index) in steps" :key="step.title">
         <button
           type="button"
           class="flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors"
@@ -338,7 +399,7 @@ onMounted(async () => {
 
     <!-- 1 上传 -->
     <div v-show="stepIndex === 0" class="grid grid-cols-1 gap-4 xl:grid-cols-[1.4fr_1fr]">
-      <Panel title="上传招标文件">
+      <Panel title="上传招标文件" subtitle="上传后将新建任务，按本标包原表填报。">
         <div
           class="flex flex-col items-center justify-center rounded-lg border-2 border-dashed px-6 py-12 text-center transition-colors"
           :class="dragging ? 'border-primary bg-primary/5' : 'border-border'"
@@ -365,44 +426,39 @@ onMounted(async () => {
           <input ref="fileInput" type="file" accept=".zip,.rar,.docx,.pdf" multiple class="hidden" @change="onFileSelected">
           <input ref="folderInput" type="file" webkitdirectory multiple class="hidden" @change="onFileSelected">
         </div>
-        <ul v-if="!fusion" class="mt-4 grid grid-cols-1 gap-2 text-[12px] text-muted-foreground md:grid-cols-2">
-          <li class="rounded-md border border-border p-2.5"><b class="text-foreground">按客户格式生成</b>：目录顺序、条目名称取自招标文件第六章“投标文件格式目录”，不适用项自动标注。</li>
-          <li class="rounded-md border border-border p-2.5"><b class="text-foreground">评分标准自查</b>：逐条抽取商务 / 技术评分细则，生成后核对每个评分项的响应章节与可得档位。</li>
-          <li class="rounded-md border border-border p-2.5"><b class="text-foreground">证件效期校验</b>：身份证、营业执照及各类证书按投标截止日和投标有效期校验是否过期。</li>
-          <li class="rounded-md border border-border p-2.5"><b class="text-foreground">标准 Word 文件</b>：输出 .docx，使用 Word 标题样式与自动目录，逐份抄录技术规范书参数表，内容更完整。</li>
-        </ul>
       </Panel>
       <Panel title="生成记录">
         <template #action>
-          <button type="button" class="inline-flex items-center gap-1 text-[12px] text-muted-foreground hover:text-primary" @click="refreshTasks">
-            <RefreshCw class="size-3.5" />刷新
+          <button type="button" :disabled="listLoading" class="inline-flex items-center gap-1 text-[12px] text-muted-foreground hover:text-primary" @click="refreshTasks()">
+            <RefreshCw class="size-3.5" :class="{ 'animate-spin': listLoading }" />{{ listLoading ? '加载中' : '刷新' }}
           </button>
         </template>
-        <ul class="space-y-2">
-          <li v-for="item in tasks" :key="item.id" class="flex items-center gap-2 rounded-md border border-border px-3 py-2 text-[12px]">
+        <p v-if="listError" role="alert" class="mb-2 text-xs text-red-700">{{ listError }}</p>
+        <ul class="max-h-96 space-y-2 overflow-y-auto">
+          <li v-for="item in tasks" :key="item.kind + ':' + item.id" class="flex items-center gap-2 rounded-md border border-border px-3 py-2 text-[12px]">
             <History class="size-4 shrink-0 text-muted-foreground" />
-            <button type="button" class="min-w-0 flex-1 text-left hover:text-primary" @click="openTask(item.id)">
-              <span class="block truncate font-medium">{{ item.projectName || item.archiveName }}</span>
+            <button type="button" class="min-w-0 flex-1 text-left hover:text-primary" @click="openHistory(item)">
+              <span class="block truncate font-medium">{{ item.name }}</span>
               <span class="block truncate text-[11px] text-muted-foreground">
-                {{ item.tenderNo }} · {{ item.updatedAt.replace('T', ' ') }} ·
-                {{ item.status === 'generated' ? (fusion ? '已生成原表' : `已生成（约 ${item.estimatedPages} 页）`) : '已解析，待生成' }}
+                {{ new Date(item.time).toLocaleString('zh-CN', { hour12: false }) }} · {{ item.detail }}
               </span>
             </button>
-            <button type="button" class="rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive" title="删除记录" @click="removeTask(item.id)">
+            <span v-if="item.workflowStatus" class="shrink-0 text-xs text-muted-foreground">{{ TASK_STATUS_LABEL[item.workflowStatus as TaskStatus] || item.workflowStatus }}</span>
+            <button v-if="item.kind !== 'classic' && !item.workflowLocked" type="button" class="rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive" title="删除记录" @click="removeTask(item)">
               <Trash2 class="size-3.5" />
             </button>
           </li>
-          <li v-if="!tasks.length" class="py-6 text-center text-[12px] text-muted-foreground">还没有生成记录</li>
+          <li v-if="!tasks.length && !listLoading && !listError" class="py-6 text-center text-[12px] text-muted-foreground">还没有生成记录</li>
         </ul>
       </Panel>
-      <Panel v-if="!fusion" title="历史标书库" subtitle="导入公司往期投标文件，生成时按评分点复用同类章节（自动替换为本项目名称）。">
+      <Panel class="xl:col-span-2" title="历史标书库" subtitle="按评分点推荐同类章节。请在技术响应中核实后采用，暗标不推荐历史内容。">
         <BidGenCorpusPanel />
       </Panel>
     </div>
 
     <!-- 2 解析确认 -->
     <Panel v-if="task" v-show="stepIndex === 1" :title="`解析结果 · ${task.archiveName}`">
-      <BidGenTenderPanel ref="tenderPanel" v-model:lot-codes="lotCodes" v-model:package-no="packageNo" v-model:sign-date="signDate" :task="task" />
+      <BidGenTenderPanel :key="task.id" ref="tenderPanel" v-model:lot-codes="lotCodes" v-model:package-no="packageNo" v-model:sign-date="signDate" :task="task" />
     </Panel>
 
     <!-- 3 企业资料 -->
@@ -410,7 +466,7 @@ onMounted(async () => {
       :subtitle="fusion ? '确认投标主体，按需补充资料。下一步自动保存企业资料并检查原件，缺项可在预览时补齐。' : '根据投标资料库中的已有数据自动匹配；未匹配到的内容再手动补充，生成标书时使用当前资料。'">
       <BidGenProfilePanel
         ref="profilePanel"
-        :key="fusion ? task.id : 'classic'"
+        :key="task.id"
         :fusion="fusion"
         :task-id="task.id"
         :bid-deadline="task.tender.bidDeadline"
@@ -433,7 +489,7 @@ onMounted(async () => {
         <RouterLink :to="{ path: '/tender-qa', query: { record: task.recordId } }" class="text-primary">进入标书评分</RouterLink>
         <RouterLink v-if="task.workflowLocked" to="/approval" class="text-primary">查看审批流程</RouterLink>
       </div>
-      <BidGenResultPanel :task="task" :record-id="task.recordId || undefined" />
+      <BidGenResultPanel :key="task.id" :task="task" :record-id="task.recordId || undefined" />
     </div>
 
     <!-- 底部操作 -->

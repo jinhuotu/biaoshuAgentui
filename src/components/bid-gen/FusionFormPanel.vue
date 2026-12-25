@@ -60,6 +60,26 @@ const currentDraft = computed(() => draftFingerprint.value === fingerprint.value
 const dirty = computed(() => profileChanged.value || (!!checkedInput.value && JSON.stringify(checkedInput.value) !== fingerprint.value))
 const taskScopeChanged = computed(() => props.packageNo !== checkedInput.value?.packageNo ||
   JSON.stringify(props.lotCodes) !== JSON.stringify(checkedInput.value?.lotCodes))
+const corpusOptions = computed(() => {
+  const options: NonNullable<FusionManifest['corpusSuggestions']> = {}
+  const savedInput = checkedInput.value
+  const suggestions = plan.value?.corpusSuggestions
+  if (!savedInput || !suggestions || plan.value?.blind || props.task.workflowLocked || profileChanged.value) return options
+  // 可连续采用不同评分点，其他输入变化后必须重新核对。
+  const scope = (value: FusionInput) => JSON.stringify({ ...value, responses: undefined })
+  if (scope(savedInput) !== scope(input.value)) return options
+  for (const section of sections.value) {
+    for (const { id, anchor } of section.targets) {
+      const candidate = suggestions[id]
+      if (anchor && candidate?.text && !responses.value[id]) options[id] = candidate
+    }
+  }
+  return options
+})
+function adoptCorpus(id: string) {
+  const candidate = corpusOptions.value[id]
+  if (candidate && !props.busy) responses.value[id] = candidate.text
+}
 const outdated = computed(() => !!checkedInput.value && plan.value?.canDraft === undefined)
 const canDraft = computed(() => !outdated.value && (!plan.value || dirty.value || plan.value.canDraft !== false))
 const targetId = (target: string) => 'fusion-' + encodeURIComponent(target)
@@ -277,7 +297,8 @@ defineExpose({ check, generate, verified, generateDraft, canDraft, status, uploa
         <button type="button" :aria-pressed="!showPreview" class="rounded-md border px-3 py-1.5 aria-pressed:bg-primary aria-pressed:text-primary-foreground" @click="showPreview = false">项目与原表填报</button>
         <span v-if="draft && !currentDraft && canDraft" class="text-xs text-amber-700">上次草稿可能与当前填报不同，请更新预览。</span>
       </div>
-      <FusionDraftPreview v-if="draft && showPreview && canDraft" :draft="draft" :task-id="task.id" />
+      <FusionDraftPreview v-if="draft && showPreview && canDraft" :draft="draft" :task-id="task.id"
+        :editable="currentDraft && !busy && !uploading && !task.workflowLocked" @locate="jump" />
   <fieldset v-show="!showPreview || !canDraft" id="fusion-forms" class="min-w-0 space-y-3 rounded-lg border border-border bg-card p-4" :disabled="task.workflowLocked || busy || uploading">
     <legend class="px-1 font-medium">本包原件与填报确认</legend>
     <div class="grid gap-3 md:grid-cols-3">
@@ -295,15 +316,21 @@ defineExpose({ check, generate, verified, generateDraft, canDraft, status, uploa
     <details v-for="section in sections" :key="section.source + section.title" class="rounded border p-3">
       <summary class="cursor-pointer font-medium">技术响应 · {{ section.title }}（已填 {{ section.filled }}/{{ section.targets.length }}）</summary>
       <p class="mt-2 break-all text-xs text-muted-foreground">{{ section.source }} · 按原件要点填入已核实的方案。暗标请勿填写可识别投标人身份的信息。</p>
-      <label v-for="target in section.targets" :key="target.id" class="mt-3 block">
-        <b>{{ target.factor }}</b>
+      <div v-for="target in section.targets" :key="target.id" class="mt-3">
+        <label :for="targetId('response:' + target.id)" class="font-semibold">{{ target.factor }}</label>
         <span class="my-1 block whitespace-pre-line text-xs">{{ target.rule }}</span>
         <span v-if="target.anchor" class="text-xs text-muted-foreground">原文位置 · {{ target.anchor }}</span>
         <span v-else class="text-red-700">缺少唯一插入位置，请核对模板和编制要点。</span>
+        <details v-if="corpusOptions[target.id]" class="my-2 rounded border bg-muted/30 p-2 text-xs">
+          <summary class="cursor-pointer break-all font-medium">历史章节 · {{ corpusOptions[target.id]?.source }} · {{ corpusOptions[target.id]?.section }}</summary>
+          <p class="my-2 max-h-48 overflow-y-auto whitespace-pre-wrap break-words">{{ corpusOptions[target.id]?.text }}</p>
+          <p class="text-muted-foreground">请核对项目名称、工期及技术参数。采用后可编辑，正式生成前需重新核对。</p>
+          <button type="button" :disabled="busy" class="mt-2 rounded border px-2 py-1 text-primary" @click="adoptCorpus(target.id)">采用历史章节并编辑</button>
+        </details>
         <button v-if="target.anchor && plan?.drafts?.[target.id] && !responses[target.id]" type="button"
           class="my-1 block rounded border px-2 py-1 text-xs text-primary" @click="responses[target.id] = plan?.drafts?.[target.id] || ''">采用建议草稿并编辑</button>
         <textarea :id="targetId('response:' + target.id)" v-model="responses[target.id]" :disabled="!target.anchor" rows="3" class="mt-1 block w-full rounded border p-2" placeholder="填写本项技术响应，核对后写入原件" />
-      </label>
+      </div>
     </details>
     <template v-if="plan">
       <div v-for="template in plan.templates" :key="template.source" class="rounded bg-muted/50 p-2 text-xs">

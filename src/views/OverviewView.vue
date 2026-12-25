@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { ChevronRight, Ellipsis, FileText, Loader2, X } from 'lucide-vue-next'
 import { ApiError } from '@/lib/api'
 import { fetchTenderRecords, type TenderRecordItem } from '@/lib/tenders-api'
+import { taskEditLocation } from '@/lib/tender-tasks'
 import { fmtAgo } from '@/lib/time'
 import { NAV_ITEM_DESC } from '@/config/nav'
 import { useNavDragReorder } from '@/composables/useNavDragReorder'
@@ -44,7 +45,7 @@ function openModule(href: string, _label: string) {
 }
 
 function openTenderRecord(item: TenderRecordItem) {
-  void router.push({ path: '/tenders', query: { record: item.id } })
+  void router.push(taskEditLocation({ source: item.source, sourceTaskId: item.sourceTaskId, recordId: item.id }))
 }
 
 function openWorkTasks(status?: 'processing' | 'pending' | 'won') {

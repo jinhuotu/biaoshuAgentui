@@ -1,11 +1,14 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { renderAsync } from 'docx-preview'
 import { AlertTriangle, CheckCircle2, CircleDashed, Download, FileText, ShieldCheck } from 'lucide-vue-next'
+import FusionPdfViewer from './FusionPdfViewer.vue'
 import BidGenOutlineTree from './BidGenOutlineTree.vue'
 import {
   downloadBidFile,
   fetchBidFileBlob,
+  openFusionPdf,
+  type FusionPdfDocument,
   type BidTask,
   type CertificateStatus,
   type ScoreCheckItem,
@@ -55,11 +58,17 @@ const previewState = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const previewError = ref('')
 const downloading = ref('')
 const errorMessage = ref('')
+const viewer = shallowRef<FusionPdfDocument | null>(null)
+let pendingPreview: AbortController | undefined
+const previewNotice = ref('')
 let previewToken = 0
 
 const snapshot = computed(() => props.task.result!)
 const result = computed(() => 'scoreCheck' in snapshot.value ? snapshot.value : null)
 const fusion = computed(() => props.task.mode === 'fusion')
+const recordVersion = computed(() => fusion.value && props.recordId
+  ? { generatedAt: snapshot.value.generatedAt, contentDigest: snapshot.value.contentDigest }
+  : undefined)
 const hasScoreResults = computed(() => result.value?.scoreCheck.available ?? !!result.value?.scoreCheck.items.length)
 const wordFiles = computed(() => snapshot.value.files.filter((file) => file.name.endsWith('.docx')))
 const scoreItems = computed<ScoreCheckItem[]>(() =>
@@ -99,7 +108,7 @@ async function download(name: string) {
   downloading.value = name
   errorMessage.value = ''
   try {
-    await downloadBidFile(props.task.id, name, props.recordId)
+    await downloadBidFile(props.task.id, name, props.recordId, undefined, recordVersion.value)
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : String(error)
   } finally {
@@ -107,15 +116,40 @@ async function download(name: string) {
   }
 }
 
-async function renderPreview() {
-  const host = previewHost.value
-  if (!host || !previewFile.value) return
-  const token = ++previewToken
-  host.replaceChildren()
-  previewState.value = 'loading'
+function clearPreview() {
+  previewToken++
+  pendingPreview?.abort()
+  viewer.value = null
+  previewNotice.value = ''
+  previewHost.value?.replaceChildren()
+  previewState.value = 'idle'
   previewError.value = ''
+}
+
+async function renderPreview(quick = false, unavailable = false) {
+  clearPreview()
+  const host = previewHost.value
+  const file = previewFile.value
+  if (!host || !file) return
+  const token = previewToken
+  const { task, recordId } = props
+  const version = recordVersion.value
+  previewState.value = 'loading'
   try {
-    const blob = await fetchBidFileBlob(props.task.id, previewFile.value, props.recordId)
+    if (recordId && version) {
+      if (!quick && !unavailable) {
+        pendingPreview = new AbortController()
+        const doc = await openFusionPdf({ recordId, file, version }, pendingPreview.signal)
+        if (token !== previewToken) return
+        if (doc) {
+          viewer.value = doc
+          previewState.value = 'ready'
+          return
+        }
+      }
+      previewNotice.value = (quick ? '快速预览' : 'PDF 暂不可用，已切换到快速预览') + '。排版和分页可能与 Word 不同，请下载原件核对。'
+    }
+    const blob = await fetchBidFileBlob(task.id, file, recordId, undefined, version)
     if (token !== previewToken) return
     const rendered = document.createElement('div')
     await renderAsync(blob, rendered, undefined, {
@@ -139,25 +173,26 @@ async function renderPreview() {
   }
 }
 
-watch(() => [props.task.id, props.task.result?.generatedAt], () => {
-  previewToken += 1
+onBeforeUnmount(clearPreview)
+
+watch(() => [props.task.id, props.recordId, fusion.value, snapshot.value.generatedAt, snapshot.value.contentDigest], () => {
+  clearPreview()
   previewFile.value = ''
-  previewState.value = 'idle'
-  previewError.value = ''
   errorMessage.value = ''
   activeTab.value = fusion.value ? 'preview' : 'risk'
 }, { immediate: true })
 
 watch(
-  () => [activeTab.value, previewFile.value, snapshot.value.generatedAt],
+  () => [activeTab.value, previewFile.value, props.recordId, recordVersion.value, snapshot.value.generatedAt],
   async ([tab]) => {
     if (tab !== 'preview') return
     if (!previewFile.value) {
       previewFile.value = wordFiles.value.find((file) => file.key === 'business')?.name ?? wordFiles.value[0]?.name ?? ''
       return
     }
+    const token = previewToken
     await nextTick()
-    await renderPreview()
+    if (token === previewToken) await renderPreview()
   },
   { immediate: true },
 )
@@ -341,10 +376,18 @@ watch(
         >
           {{ file.label }}
         </button>
-        <span v-if="previewState === 'loading'" class="text-muted-foreground">正在渲染…（完整版页数较多，需要几秒）</span>
-        <span v-if="previewState === 'error'" class="text-red-600">{{ previewError }}</span>
+        <template v-if="recordVersion">
+          <button type="button" class="ml-auto rounded-md border px-2.5 py-1 aria-pressed:bg-muted" :aria-pressed="!previewNotice"
+            :disabled="!previewNotice && previewState !== 'error'" @click="renderPreview()">{{ previewNotice || previewState === 'error' ? '重试 PDF 预览' : 'PDF 预览' }}</button>
+          <button type="button" class="rounded-md border px-2.5 py-1 aria-pressed:bg-muted" :aria-pressed="!!previewNotice"
+            :disabled="!!previewNotice && previewState !== 'error'" @click="renderPreview(true)">快速预览</button>
+        </template>
+        <span v-if="previewState === 'loading'" role="status" class="text-muted-foreground">{{ recordVersion && !previewNotice ? '正在生成 PDF 预览，首次排版可能需要一些时间…' : '正在渲染…（完整版页数较多，需要几秒）' }}</span>
+        <span v-if="previewState === 'error'" role="alert" class="text-red-600">{{ previewError }}</span>
       </div>
-      <div ref="previewHost" class="bid-preview-host" />
+      <p v-if="previewNotice" role="status" class="mb-2 text-xs text-muted-foreground">{{ previewNotice }}</p>
+      <FusionPdfViewer v-if="viewer" :key="previewToken" :doc="viewer" @unavailable="renderPreview(false, true)" />
+      <div v-show="!viewer && (!recordVersion || !!previewNotice)" ref="previewHost" class="bid-preview-host" />
     </div>
 
     <!-- 证件效期 -->

@@ -69,7 +69,7 @@ onMounted(load)
           <Trash2 class="size-3.5" />
         </button>
       </li>
-      <li v-if="!corpus.sources.length" class="text-muted-foreground">还没有导入往期标书。导入后，同类评分点会补充“结合我方同类项目经验”的内容。</li>
+      <li v-if="!corpus.sources.length" class="text-muted-foreground">还没有导入往期标书。导入后可在技术响应中查看匹配的历史章节。</li>
     </ul>
   </div>
 </template>

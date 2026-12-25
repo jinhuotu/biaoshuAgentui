@@ -25,7 +25,6 @@ const MIGRATED_VIEWS: Record<string, () => Promise<{ default: Component }>> = {
   '/mcp-manage': () => import('@/views/McpManageView.vue'),
   '/knowledge': () => import('@/views/KnowledgeListView.vue'),
   '/tenders': () => import('@/views/BidGenView.vue'),
-  '/tenders-fusion': () => import('@/views/FusionBidView.vue'),
   '/tenders/workbench': () => import('@/views/TenderWorkbenchView.vue'),
   '/tender-package-wizard': () => import('@/views/TenderPackageWizard.vue'),
   '/tender-package': () => import('@/views/TenderPackageView.vue'),
@@ -81,11 +80,15 @@ function buildFeatureRoutes(): RouteRecordRaw[] {
 
   routes.push(
     {
-      // 旧版（模型生成）标书页，保留入口便于对照
+      path: 'tenders-fusion',
+      name: 'tenders-fusion',
+      redirect: '/tenders',
+    },
+    {
       path: 'tenders-classic',
       name: 'tenders-classic',
-      component: () => import('@/views/TendersView.vue'),
-      meta: { title: 'AI标书生成（旧版）' },
+      component: () => import('@/views/ClassicTenderRecord.vue'),
+      meta: { title: '历史标书记录' },
     },
     {
       path: 'knowledge/:baseId',
@@ -145,6 +148,13 @@ router.beforeEach(async (to) => {
     const ok = canAccessPath(to.path, auth.isAdmin, auth.menus)
     if (!ok) {
       return { path: '/' }
+    }
+    const record = typeof to.query.record === 'string' && to.query.record.trim()
+    if (to.path === '/tenders' && record && !to.query.id) {
+      return { path: '/tenders-classic', query: to.query, hash: to.hash }
+    }
+    if (to.path === '/tenders-classic' && !record) {
+      return { path: '/tenders', query: to.query, hash: to.hash }
     }
   }
   return true
